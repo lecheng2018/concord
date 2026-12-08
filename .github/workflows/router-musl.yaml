@@ -1,78 +1,104 @@
 name: router-musl
 
-# 自建工作流。上游 CI 从不产 aarch64-unknown-linux-musl（全仓 workflow 内该 triple 命中 0 次，
-# rust-toolchain.toml 的 targets 也不含 musl），见 docs/compatibility.md「Self-Compiled linux-musl Builds」。
+# 自建工作流：每天同步上游主线，然后编出适配 AN7581 的 aarch64-musl 内核。
+# 上游 CI 不产该目标（全仓 workflow 内 aarch64-unknown-linux-musl 命中 0 次，
+# rust-toolchain.toml 也不含 musl），且多个 job 带 `if: ${{ !github.event.repository.fork }}`。
 #
-# 目标机 HG5585F / AN7581 实测条件：
-#   · Cortex-A53×4，/proc/cpuinfo Features = fp asimd evtstrm crc32 cpuid —— 无 aes/pmull/sha
-#   · getconf PAGE_SIZE = 4096
-#   · 用户态是 musl（ld-musl-aarch64.so.1）→ 只能用 musl target，gnu 版跑不起来
+# 目标机实测条件：
+#   · Cortex-A53×4，/proc/cpuinfo Features = fp asimd evtstrm crc32 cpuid（无 armv8 AES/PMULL）
+#   · getconf PAGE_SIZE = 4096 → jemalloc 需显式 LG_PAGE=12，否则按 64KiB 取整
+#   · 用户态 musl（ld-musl-aarch64.so.1）→ 只能 musl target
+# RSS 依据 docs/compatibility.md 与上游 benchmark：调优 jemalloc(LG_PAGE=12) 8.0MiB，
+# LG_PAGE=16 15.5MiB，musl 默认 11.6MiB 且配置重载时冲到 45.4MiB。
 #
-# 为什么带 jemalloc：musl 的 mallocng 没有 malloc_trim 等价物，配置重载 / rule / geo 更新后
-# 无法把空闲页还给内核。上游 benchmark（.agents/reference-choices.md）：调优 jemalloc(LG_PAGE=12)
-# RssAnon 8.0MiB；LG_PAGE=16 = 15.5MiB；musl 默认 = 11.6MiB 且 5 次重载中冲到 45.4MiB。
-#
-# 为什么用 cross 而不是裸 apt：BoringSSL/AWS-LC 需要 C++ 交叉编译器，Ubuntu 的 musl-tools 只给
-# musl-gcc，没有 musl-g++；官方 cross 镜像自带完整 musl C/C++ 工具链 + make + cmake，
-# 也正是本仓库此前在 NAS 上验证通过的那条路径。
-#
-# 不要用 UPX：低内存板子上解压段会变成不可换出的 RssShmem（实测 +37MB），纯负收益。
+# 同步用 merge 提交：xtask check-commits 走 `git log --no-merges`，merge 不被 lint，日常同步不会抹红 CI。
 
 on:
+  schedule:
+    - cron: "30 1 * * *" # UTC 01:30 = 北京 09:30
   workflow_dispatch:
     inputs:
+      sync:
+        description: "先合并上游 main 再编译（关掉则只编当前分支）"
+        type: boolean
+        default: true
       jemalloc:
-        description: '启用 --features jemalloc（musl 上降低 RSS，建议开）'
+        description: "启用 --features jemalloc（musl 上降低 RSS，建议开）"
         type: boolean
         default: true
       lg_page:
-        description: 'JEMALLOC_SYS_WITH_LG_PAGE（4KiB 内核=12；需兼容 16/64KiB 内核才填 16）'
+        description: "JEMALLOC_SYS_WITH_LG_PAGE（4KiB 内核=12；需兼容 16/64KiB 才填 16）"
         type: choice
-        default: '12'
+        default: "12"
         options:
-          - '12'
-          - '16'
+          - "12"
+          - "16"
       strip:
-        description: '构建后 strip -s'
+        description: "构建后 strip -s（不要开 UPX：低内存板子上解压段会变成不可换出的 RssShmem）"
         type: boolean
         default: true
       jobs:
-        description: 'cargo -j（fat LTO 内存紧张时降到 1）'
-        default: '2'
+        description: "cargo -j（fat LTO 内存紧张时降到 1）"
+        default: "2"
 
 permissions:
-  contents: read
+  contents: write # 同步后要把 merge 提交推回本仓库 main
 
 concurrency:
   group: ${{ github.workflow }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   TRIPLE: aarch64-unknown-linux-musl
-  # 与上游 release 构建一致，用于压体积
+  UPSTREAM: https://github.com/concord-net/concord
   CFLAGS: -DNDEBUG
   CXXFLAGS: -DNDEBUG
   # 必须保留：radix64 大泛型符号在默认栈下会报 "thread 'main' has overflowed its stack"
-  RUST_MIN_STACK: '16777216'
+  RUST_MIN_STACK: "16777216"
   CORE_MAX_BYTES: 38000000
 
 jobs:
   build:
-    name: concord for AN7581 (aarch64-musl via cross)
+    name: sync main + build aarch64-musl
     runs-on: ubuntu-latest
     timeout-minutes: 150
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Sync upstream main
+        if: ${{ github.event_name == 'schedule' || inputs.sync }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch "$UPSTREAM" main
+          up=$(git rev-parse FETCH_HEAD)
+          echo "上游 main = ${up:0:12}" | sed 's/^/  /'
+          if git merge-base --is-ancestor "$up" HEAD; then
+            echo "本仓库已包含上游最新提交，无需合并"
+            echo "UPSTREAM_SHA=${up:0:8}" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "合并上游到本仓库 main…"
+          if ! git merge --no-edit -m "chore(sync): merge upstream concord-net/concord main" "$up"; then
+            git merge --abort
+            echo "::error::上游合并有冲突，已放弃自动合并，请手工处理"
+            exit 1
+          fi
+          git push origin HEAD:main
+          echo "UPSTREAM_SHA=${up:0:8}" >> "$GITHUB_ENV"
 
       - name: Install host tools
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu file
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu file
           docker --version
 
       - name: Install cross
@@ -87,9 +113,9 @@ jobs:
           # cross 只把少数环境变量带进容器，直接 export 不保证生效；
           # 写进 .cargo/config.toml 的 [env] 段，cargo 会把它交给 build script，与容器无关。
           if grep -q "JEMALLOC_SYS_WITH_LG_PAGE" .cargo/config.toml; then
-            sed -i "s/^JEMALLOC_SYS_WITH_LG_PAGE.*/JEMALLOC_SYS_WITH_LG_PAGE = \"${{ inputs.lg_page }}\"/" .cargo/config.toml
+            sed -i "s/^JEMALLOC_SYS_WITH_LG_PAGE.*/JEMALLOC_SYS_WITH_LG_PAGE = \"${{ inputs.lg_page || '12' }}\"/" .cargo/config.toml
           else
-            sed -i "/^\[env\]/a JEMALLOC_SYS_WITH_LG_PAGE = \"${{ inputs.lg_page }}\"" .cargo/config.toml
+            sed -i "/^\[env\]/a JEMALLOC_SYS_WITH_LG_PAGE = \"${{ inputs.lg_page || '12' }}\"" .cargo/config.toml
           fi
           sed -n "/^\[env\]/,+6p" .cargo/config.toml
 
@@ -106,16 +132,16 @@ jobs:
 
       - name: Build
         env:
-          CARGO_BUILD_JOBS: ${{ inputs.jobs }}
+          CARGO_BUILD_JOBS: ${{ inputs.jobs || '2' }}
         run: |
           set -euo pipefail
           feats=""
-          if [ "${{ inputs.jemalloc }}" = "true" ]; then feats="--features jemalloc"; fi
+          if [ "${{ inputs.jemalloc }}" != "false" ]; then feats="--features jemalloc"; fi
           echo "构建: cross build --release --locked --target $TRIPLE -p concord-desktop $feats"
           cross build --release --locked --target "$TRIPLE" -p concord-desktop $feats
 
       - name: Strip
-        if: ${{ inputs.strip }}
+        if: ${{ inputs.strip != false }}
         run: |
           set -euo pipefail
           BIN="target/$TRIPLE/release/concord"
@@ -132,14 +158,14 @@ jobs:
           bytes=$(stat -c %s "$BIN")
           echo "size_bytes=$bytes"
           awk -v b="$bytes" 'BEGIN{printf "size_mib=%.1f\n", b/1048576}'
+          echo "upstream_sha=${UPSTREAM_SHA:-unknown}"
 
       - name: Check size against upstream budget
         run: cargo run --locked -p xtask -- check-size "target/$TRIPLE/release/concord" "$CORE_MAX_BYTES"
 
       - name: Verify artifact is aarch64 static musl
-        # 不能用 file 判断：它对静态 musl 只输出 "statically linked"，不含 musl 字样，
-        # 早先那版 `grep -qi musl || echo 警告` 实际永远走警告分支，等于没验。
-        # 这里直接解析 ELF 头与程序头，并用 glibc/musl 字节指纹做否决，会真正 fail 构建。
+        # 不能用 file 判断：它对静态 musl 只输出 "statically linked"，不含 musl 字样。
+        # 解析 ELF 头与程序头 + glibc/musl 字节指纹，不合格直接红掉构建。
         run: |
           set -euo pipefail
           python3 - "target/$TRIPLE/release/concord" <<'PY'
@@ -155,7 +181,7 @@ jobs:
           phentsize = struct.unpack_from("<H", d, 54)[0]
           phnum = struct.unpack_from("<H", d, 56)[0]
           types = [struct.unpack_from("<I", d, phoff + i * phentsize)[0] for i in range(phnum)]
-          if 3 in types:                      # PT_INTERP => 动态链接
+          if 3 in types:
               bad.append("存在 PT_INTERP，是动态链接而非静态 musl")
           glibc = d.count(b"GLIBC_") + d.count(b"glibc-") + d.count(b"__libc_start_main")
           musl = d.count(b"musl") + d.count(b"__musl_")
@@ -164,9 +190,11 @@ jobs:
           if musl < 1:
               bad.append("未检出 musl 指纹")
           print(f"e_machine={mach} 程序头={phnum} PT_INTERP={'无' if 3 not in types else '有'} "
-                f"glibc指纹={glibc} musl指纹={musl} 大小={len(d)}")
+                f"glibc={glibc} musl={musl} 大小={len(d)}")
           if bad:
-              print("不合格:"); [print("  -", x) for x in bad]
+              print("不合格:")
+              for x in bad:
+                  print("  -", x)
               sys.exit(1)
           print("合格：aarch64 + 静态 + musl，无 glibc 痕迹")
           PY
@@ -174,9 +202,9 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: concord-${{ github.sha }}-aarch64-musl-jemalloc${{ inputs.jemalloc }}-lg${{ inputs.lg_page }}
+          name: concord-${{ github.sha }}-up${{ env.UPSTREAM_SHA }}-aarch64-musl-jemalloc${{ inputs.jemalloc != false }}-lg${{ inputs.lg_page || '12' }}
           path: |
             target/aarch64-unknown-linux-musl/release/concord
             target/aarch64-unknown-linux-musl/release/concord.sha256
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 14
