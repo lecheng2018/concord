@@ -136,13 +136,40 @@ jobs:
       - name: Check size against upstream budget
         run: cargo run --locked -p xtask -- check-size "target/$TRIPLE/release/concord" "$CORE_MAX_BYTES"
 
-      - name: Verify artifact is aarch64 musl
+      - name: Verify artifact is aarch64 static musl
+        # 不能用 file 判断：它对静态 musl 只输出 "statically linked"，不含 musl 字样，
+        # 早先那版 `grep -qi musl || echo 警告` 实际永远走警告分支，等于没验。
+        # 这里直接解析 ELF 头与程序头，并用 glibc/musl 字节指纹做否决，会真正 fail 构建。
         run: |
           set -euo pipefail
-          out=$(file "target/$TRIPLE/release/concord")
-          echo "$out"
-          echo "$out" | grep -q "aarch64" || { echo "不是 aarch64"; exit 1; }
-          echo "$out" | grep -qi "musl" || echo "警告：file 未标出 musl，部署前请在设备上确认"
+          python3 - "target/$TRIPLE/release/concord" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], "rb").read()
+          bad = []
+          if d[:4] != b"\x7fELF":
+              bad.append("不是 ELF")
+          mach = struct.unpack_from("<H", d, 18)[0]
+          if mach != 183:
+              bad.append(f"e_machine={mach} 非 aarch64(183)")
+          phoff = struct.unpack_from("<Q", d, 32)[0]
+          phentsize = struct.unpack_from("<H", d, 54)[0]
+          phnum = struct.unpack_from("<H", d, 56)[0]
+          types = [struct.unpack_from("<I", d, phoff + i * phentsize)[0] for i in range(phnum)]
+          if 3 in types:                      # PT_INTERP => 动态链接
+              bad.append("存在 PT_INTERP，是动态链接而非静态 musl")
+          glibc = d.count(b"GLIBC_") + d.count(b"glibc-") + d.count(b"__libc_start_main")
+          musl = d.count(b"musl") + d.count(b"__musl_")
+          if glibc:
+              bad.append(f"检出 glibc 指纹 {glibc} 处")
+          if musl < 1:
+              bad.append("未检出 musl 指纹")
+          print(f"e_machine={mach} 程序头={phnum} PT_INTERP={'无' if 3 not in types else '有'} "
+                f"glibc指纹={glibc} musl指纹={musl} 大小={len(d)}")
+          if bad:
+              print("不合格:"); [print("  -", x) for x in bad]
+              sys.exit(1)
+          print("合格：aarch64 + 静态 + musl，无 glibc 痕迹")
+          PY
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
