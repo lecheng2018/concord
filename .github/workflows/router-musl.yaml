@@ -1,0 +1,155 @@
+name: router-musl
+
+# 自建工作流。上游 CI 从不产 aarch64-unknown-linux-musl（全仓 workflow 内该 triple 命中 0 次，
+# rust-toolchain.toml 的 targets 也不含 musl），见 docs/compatibility.md「Self-Compiled linux-musl Builds」。
+#
+# 目标机 HG5585F / AN7581 实测条件：
+#   · Cortex-A53×4，/proc/cpuinfo Features = fp asimd evtstrm crc32 cpuid —— 无 aes/pmull/sha
+#   · getconf PAGE_SIZE = 4096
+#   · 用户态是 musl（ld-musl-aarch64.so.1）→ 只能用 musl target，gnu 版跑不起来
+#
+# 为什么带 jemalloc：musl 的 mallocng 没有 malloc_trim 等价物，配置重载 / rule / geo 更新后
+# 无法把空闲页还给内核。上游 benchmark（.agents/reference-choices.md）：调优 jemalloc(LG_PAGE=12)
+# RssAnon 8.0MiB；LG_PAGE=16 = 15.5MiB；musl 默认 = 11.6MiB 且 5 次重载中冲到 45.4MiB。
+#
+# 为什么用 cross 而不是裸 apt：BoringSSL/AWS-LC 需要 C++ 交叉编译器，Ubuntu 的 musl-tools 只给
+# musl-gcc，没有 musl-g++；官方 cross 镜像自带完整 musl C/C++ 工具链 + make + cmake，
+# 也正是本仓库此前在 NAS 上验证通过的那条路径。
+#
+# 不要用 UPX：低内存板子上解压段会变成不可换出的 RssShmem（实测 +37MB），纯负收益。
+
+on:
+  workflow_dispatch:
+    inputs:
+      jemalloc:
+        description: '启用 --features jemalloc（musl 上降低 RSS，建议开）'
+        type: boolean
+        default: true
+      lg_page:
+        description: 'JEMALLOC_SYS_WITH_LG_PAGE（4KiB 内核=12；需兼容 16/64KiB 内核才填 16）'
+        type: choice
+        default: '12'
+        options:
+          - '12'
+          - '16'
+      strip:
+        description: '构建后 strip -s'
+        type: boolean
+        default: true
+      jobs:
+        description: 'cargo -j（fat LTO 内存紧张时降到 1）'
+        default: '2'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TRIPLE: aarch64-unknown-linux-musl
+  # 与上游 release 构建一致，用于压体积
+  CFLAGS: -DNDEBUG
+  CXXFLAGS: -DNDEBUG
+  # 必须保留：radix64 大泛型符号在默认栈下会报 "thread 'main' has overflowed its stack"
+  RUST_MIN_STACK: '16777216'
+  CORE_MAX_BYTES: 38000000
+
+jobs:
+  build:
+    name: concord for AN7581 (aarch64-musl via cross)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils-aarch64-linux-gnu file
+          docker --version
+
+      - name: Install cross
+        run: |
+          set -euo pipefail
+          cargo install cross --git https://github.com/cross-rs/cross --locked
+          cross --version
+
+      - name: Pin jemalloc page size for 4KiB kernels
+        run: |
+          set -euo pipefail
+          # cross 只把少数环境变量带进容器，直接 export 不保证生效；
+          # 写进 .cargo/config.toml 的 [env] 段，cargo 会把它交给 build script，与容器无关。
+          if grep -q "JEMALLOC_SYS_WITH_LG_PAGE" .cargo/config.toml; then
+            sed -i "s/^JEMALLOC_SYS_WITH_LG_PAGE.*/JEMALLOC_SYS_WITH_LG_PAGE = \"${{ inputs.lg_page }}\"/" .cargo/config.toml
+          else
+            sed -i "/^\[env\]/a JEMALLOC_SYS_WITH_LG_PAGE = \"${{ inputs.lg_page }}\"" .cargo/config.toml
+          fi
+          sed -n "/^\[env\]/,+6p" .cargo/config.toml
+
+      - name: Add musl target
+        run: |
+          rustup target add "$TRIPLE"
+          rustup target list --installed | grep musl
+          rustc -vV | head -6
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cross-musl-${{ inputs.jemalloc }}-lg${{ inputs.lg_page }}
+
+      - name: Build
+        env:
+          CARGO_BUILD_JOBS: ${{ inputs.jobs }}
+        run: |
+          set -euo pipefail
+          feats=""
+          if [ "${{ inputs.jemalloc }}" = "true" ]; then feats="--features jemalloc"; fi
+          echo "构建: cross build --release --locked --target $TRIPLE -p concord-desktop $feats"
+          cross build --release --locked --target "$TRIPLE" -p concord-desktop $feats
+
+      - name: Strip
+        if: ${{ inputs.strip }}
+        run: |
+          set -euo pipefail
+          BIN="target/$TRIPLE/release/concord"
+          ls -l "$BIN"
+          aarch64-linux-gnu-strip -s "$BIN" || echo "strip 失败，保留未剥离产物"
+          ls -l "$BIN"
+
+      - name: Report identity
+        run: |
+          set -euo pipefail
+          BIN="target/$TRIPLE/release/concord"
+          file "$BIN"
+          sha256sum "$BIN" | tee "$BIN.sha256"
+          bytes=$(stat -c %s "$BIN")
+          echo "size_bytes=$bytes"
+          awk -v b="$bytes" 'BEGIN{printf "size_mib=%.1f\n", b/1048576}'
+
+      - name: Check size against upstream budget
+        run: cargo run --locked -p xtask -- check-size "target/$TRIPLE/release/concord" "$CORE_MAX_BYTES"
+
+      - name: Verify artifact is aarch64 musl
+        run: |
+          set -euo pipefail
+          out=$(file "target/$TRIPLE/release/concord")
+          echo "$out"
+          echo "$out" | grep -q "aarch64" || { echo "不是 aarch64"; exit 1; }
+          echo "$out" | grep -qi "musl" || echo "警告：file 未标出 musl，部署前请在设备上确认"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: concord-${{ github.sha }}-aarch64-musl-jemalloc${{ inputs.jemalloc }}-lg${{ inputs.lg_page }}
+          path: |
+            target/aarch64-unknown-linux-musl/release/concord
+            target/aarch64-unknown-linux-musl/release/concord.sha256
+          if-no-files-found: error
+          retention-days: 30
