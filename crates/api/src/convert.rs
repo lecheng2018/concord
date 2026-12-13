@@ -17,7 +17,7 @@ use concord_proto::types::{
     DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
     GeneralChange, GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo,
     ProviderKind, ProxyState, ServiceFault, StateChangeKind, SubscriptionInfo, TunState, UrlHealth,
-    UsageBatch, UsageEntry, Warning,
+    UsageBatch, UsageEntry, Warning, WarningSubject,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -74,16 +74,30 @@ impl concord_engine::UsageMeasure for UsageWire {
             id,
             entries: Vec::new(),
         };
-        encoded_len(serde_json::to_vec(&empty))
+        encoded_len(|out| serde_json::to_writer(out, &empty))
     }
 
     fn entry(&self, entry: &concord_engine::UsageEntry) -> usize {
-        encoded_len(serde_json::to_vec(&usage_entry(entry)))
+        encoded_len(|out| serde_json::to_writer(out, &usage_entry(entry)))
     }
 }
 
-fn encoded_len(encoded: serde_json::Result<Vec<u8>>) -> usize {
-    encoded.map_or(usize::MAX, |bytes| bytes.len())
+struct Length(usize);
+
+impl io::Write for Length {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encoded_len(encode: impl FnOnce(&mut Length) -> serde_json::Result<()>) -> usize {
+    let mut length = Length(0);
+    encode(&mut length).map_or(usize::MAX, |()| length.0)
 }
 
 pub fn log_level(level: EngineLevel) -> LogLevel {
@@ -97,17 +111,24 @@ pub fn log_level(level: EngineLevel) -> LogLevel {
 }
 
 pub fn fault(fault: concord_engine::ServiceFault) -> ServiceFault {
+    let mut name = String::new();
+    let service = match fault.service {
+        Service::Mixed => FaultService::Mixed,
+        Service::Http => FaultService::Http,
+        Service::Socks => FaultService::Socks,
+        Service::Redir => FaultService::Redir,
+        Service::TProxy => FaultService::Tproxy,
+        Service::Tun => FaultService::Tun,
+        Service::Dns => FaultService::Dns,
+        Service::Mesh => FaultService::Mesh,
+        Service::Listener(listener) => {
+            name = listener.to_string();
+            FaultService::Listener
+        }
+    };
     ServiceFault {
-        service: match fault.service {
-            Service::Mixed => FaultService::Mixed,
-            Service::Http => FaultService::Http,
-            Service::Socks => FaultService::Socks,
-            Service::Redir => FaultService::Redir,
-            Service::TProxy => FaultService::Tproxy,
-            Service::Tun => FaultService::Tun,
-            Service::Dns => FaultService::Dns,
-            Service::Mesh => FaultService::Mesh,
-        },
+        service,
+        name,
         address: fault.address,
         reason: match fault.kind {
             io::ErrorKind::AddrInUse => FaultReason::AddressInUse,
@@ -489,10 +510,15 @@ pub fn dns_query(view: QueryView) -> DnsQueryResult {
 
 pub fn warning(view: concord_engine::WarningView) -> Warning {
     Warning {
-        level: view.level.to_string(),
-        code: Some(view.code.to_string()),
-        path: view.path,
-        message: view.message,
+        level: view.level().as_str().to_string(),
+        code: Some(view.code().to_string()),
+        path: view.path().to_string(),
+        message: view.message().to_string(),
+        key: view.key().map(str::to_string),
+        subject: view.subject().map(|subject| WarningSubject {
+            kind: subject.kind.as_str().to_string(),
+            name: subject.name.clone(),
+        }),
     }
 }
 

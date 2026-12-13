@@ -1,6 +1,9 @@
 //! Several UDP datagrams in one `sendmmsg`, with runs to one destination coalesced into a
 //! `UDP_SEGMENT` message, after sing-tun's `goPacketBatchIO.send`, and in one `recvmmsg`,
-//! after its `goPacketBatchIO.receive` (stack_go_socket_linux.go at 611d83b7).
+//! after its `goPacketBatchIO.receive` (stack_go_socket_linux.go at 611d83b7). macOS's calls
+//! are in `darwin`.
+
+use std::net::SocketAddr;
 
 use concord_common::Datagram;
 
@@ -10,6 +13,44 @@ const MAX_SEGMENTS: usize = 64;
 const MAX_MESSAGE: usize = 65_507;
 pub const UDP_BATCH: usize = 64;
 
+/// A datagram for a connected socket's peer, its framing kept apart from its payload.
+#[derive(Clone, Copy, Debug)]
+pub struct SplitDatagram<'a> {
+    pub head: &'a [u8],
+    pub body: &'a [u8],
+}
+
+/// A datagram as the `PARTS` iovecs it is sent from.
+trait Wire<const PARTS: usize> {
+    /// `None` is the peer the socket is connected to.
+    fn dst(&self) -> Option<SocketAddr>;
+    fn parts(&self) -> [&[u8]; PARTS];
+
+    fn wire_len(&self) -> usize {
+        self.parts().iter().map(|part| part.len()).sum()
+    }
+}
+
+impl Wire<1> for Datagram<'_> {
+    fn dst(&self) -> Option<SocketAddr> {
+        Some(self.dst)
+    }
+
+    fn parts(&self) -> [&[u8]; 1] {
+        [self.payload]
+    }
+}
+
+impl Wire<2> for SplitDatagram<'_> {
+    fn dst(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    fn parts(&self) -> [&[u8]; 2] {
+        [self.head, self.body]
+    }
+}
+
 /// Splits `batch` into messages, writing each one's end into `ends`; returns how many.
 /// A message after the first datagram takes following ones to the same destination that
 /// are no longer than it, and ends after one that is shorter, as GSO cuts every segment
@@ -18,7 +59,11 @@ pub const UDP_BATCH: usize = 64;
     not(any(target_os = "linux", target_os = "android")),
     allow(dead_code, reason = "only Linux and Android send with UDP_SEGMENT")
 )]
-fn plan(batch: &[Datagram<'_>], coalesce: bool, ends: &mut [usize; UDP_BATCH]) -> usize {
+fn plan<const PARTS: usize>(
+    batch: &[impl Wire<PARTS>],
+    coalesce: bool,
+    ends: &mut [usize; UDP_BATCH],
+) -> usize {
     let batch = batch.get(..UDP_BATCH).unwrap_or(batch);
     let mut messages = 0;
     let mut start = 0;
@@ -26,15 +71,15 @@ fn plan(batch: &[Datagram<'_>], coalesce: bool, ends: &mut [usize; UDP_BATCH]) -
         let mut end = start + 1;
         if let Some(first) = batch.get(start)
             && coalesce
-            && !first.payload.is_empty()
-            && u16::try_from(first.payload.len()).is_ok()
+            && first.wire_len() > 0
+            && u16::try_from(first.wire_len()).is_ok()
         {
-            let segment = first.payload.len();
+            let segment = first.wire_len();
             let mut length = segment;
             while let Some(next) = batch.get(end) {
-                let len = next.payload.len();
+                let len = next.wire_len();
                 if end - start >= MAX_SEGMENTS
-                    || next.dst != first.dst
+                    || next.dst() != first.dst()
                     || len == 0
                     || len > segment
                     || length + len > MAX_MESSAGE
@@ -57,20 +102,53 @@ fn plan(batch: &[Datagram<'_>], coalesce: bool, ends: &mut [usize; UDP_BATCH]) -
     messages
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn source(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
+
+    match i32::from(name.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the kernel wrote a `sockaddr_in` for this family, and the storage
+            // is large and aligned enough for it.
+            let sin = unsafe { &*std::ptr::from_ref(name).cast::<libc::sockaddr_in>() };
+            Some(SocketAddr::from((
+                Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
+                u16::from_be(sin.sin_port),
+            )))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: as above, for `sockaddr_in6`.
+            let sin6 = unsafe { &*std::ptr::from_ref(name).cast::<libc::sockaddr_in6>() };
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(sin6.sin6_addr.s6_addr),
+                u16::from_be(sin6.sin6_port),
+                u32::from_be(sin6.sin6_flowinfo),
+                sin6.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(target_os = "macos")]
+use darwin as sys;
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod sys {
     use std::io;
     use std::mem::zeroed;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+    use std::net::SocketAddr;
     use std::os::fd::{AsRawFd, RawFd};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use concord_common::RecvBatch;
     use concord_common::packet::{RECV_MAX, RECV_SLOT};
-    use concord_common::{Datagram, RecvBatch};
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
 
-    use super::{UDP_BATCH, plan};
+    use super::{UDP_BATCH, Wire, plan, source};
 
     /// Whether a socket may coalesce. A kernel that refuses `UDP_SEGMENT` is not asked
     /// again for that socket, as sing-tun does.
@@ -119,9 +197,9 @@ mod sys {
         }
     }
 
-    pub fn send_udp_batch(
+    pub(super) fn send_udp_batch<const PARTS: usize>(
         socket: &UdpSocket,
-        batch: &[Datagram<'_>],
+        batch: &[impl Wire<PARTS>],
         gso: &UdpGso,
     ) -> io::Result<usize> {
         let fd = socket.as_raw_fd();
@@ -130,12 +208,27 @@ mod sys {
         })
     }
 
-    pub fn send_udp_batch_fd(fd: RawFd, batch: &[Datagram<'_>], gso: &UdpGso) -> io::Result<usize> {
+    pub(super) fn send_udp_batch_fd<const PARTS: usize>(
+        fd: RawFd,
+        batch: &[impl Wire<PARTS>],
+        gso: &UdpGso,
+    ) -> io::Result<usize> {
         send(batch, gso, |headers| sendmmsg(fd, headers))
     }
 
     pub fn recv_udp_batch_fd(fd: RawFd, batch: &mut RecvBatch) -> io::Result<()> {
         recv(batch, |headers| recvmmsg(fd, headers))
+    }
+
+    /// `udp(7)`: FIONREAD gives the payload length of the next queued datagram, or 0 when
+    /// none is queued, which an empty datagram also gives.
+    pub fn next_len_fd(fd: RawFd) -> io::Result<usize> {
+        let mut len: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one `int` through the pointer, which outlives the call.
+        if unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut len) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(usize::try_from(len).unwrap_or(0))
     }
 
     fn sendmmsg(fd: RawFd, headers: &mut [libc::mmsghdr]) -> io::Result<usize> {
@@ -181,31 +274,6 @@ mod sys {
             Ok(0) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
             Ok(received) => Ok(received),
             Err(_) => Err(io::Error::last_os_error()),
-        }
-    }
-
-    fn source(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
-        match i32::from(name.ss_family) {
-            libc::AF_INET => {
-                // SAFETY: the kernel wrote a `sockaddr_in` for this family, and the storage
-                // is large and aligned enough for it.
-                let sin = unsafe { &*std::ptr::from_ref(name).cast::<libc::sockaddr_in>() };
-                Some(SocketAddr::from((
-                    Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
-                    u16::from_be(sin.sin_port),
-                )))
-            }
-            libc::AF_INET6 => {
-                // SAFETY: as above, for `sockaddr_in6`.
-                let sin6 = unsafe { &*std::ptr::from_ref(name).cast::<libc::sockaddr_in6>() };
-                Some(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::from(sin6.sin6_addr.s6_addr),
-                    u16::from_be(sin6.sin6_port),
-                    u32::from_be(sin6.sin6_flowinfo),
-                    sin6.sin6_scope_id,
-                )))
-            }
-            _ => None,
         }
     }
 
@@ -257,8 +325,8 @@ mod sys {
     }
 
     /// `call` sends the headers it is given and returns how many messages left.
-    fn send(
-        batch: &[Datagram<'_>],
+    fn send<const PARTS: usize>(
+        batch: &[impl Wire<PARTS>],
         gso: &UdpGso,
         mut call: impl FnMut(&mut [libc::mmsghdr]) -> io::Result<usize>,
     ) -> io::Result<usize> {
@@ -275,23 +343,25 @@ mod sys {
             // filled in first.
             let (mut headers, mut iovecs, mut names): (
                 [libc::mmsghdr; UDP_BATCH],
-                [libc::iovec; UDP_BATCH],
+                [[libc::iovec; PARTS]; UDP_BATCH],
                 [Name; UDP_BATCH],
             ) = unsafe { (zeroed(), zeroed(), zeroed()) };
             let mut name_lens: [libc::socklen_t; UDP_BATCH] = [0; UDP_BATCH];
             let mut controls = [[0u64; 4]; UDP_BATCH];
-            for (iovec, datagram) in iovecs.iter_mut().zip(batch) {
-                iovec.iov_base = datagram.payload.as_ptr().cast_mut().cast();
-                iovec.iov_len = datagram.payload.len();
+            for (vectors, datagram) in iovecs.iter_mut().zip(batch) {
+                for (iovec, part) in vectors.iter_mut().zip(datagram.parts()) {
+                    iovec.iov_base = part.as_ptr().cast_mut().cast();
+                    iovec.iov_len = part.len();
+                }
             }
             let mut start = 0;
             for ((slot, len), &end) in names.iter_mut().zip(&mut name_lens).zip(ends) {
-                if let Some(first) = batch.get(start) {
-                    (*slot, *len) = name(first.dst);
+                if let Some(dst) = batch.get(start).and_then(Wire::dst) {
+                    (*slot, *len) = name(dst);
                 }
                 start = end;
             }
-            let iov = iovecs.as_mut_ptr();
+            let iov = iovecs.as_mut_ptr().cast::<libc::iovec>();
             let name_at = names.as_mut_ptr();
             let control_at = controls.as_mut_ptr();
             let mut segmented = false;
@@ -300,15 +370,17 @@ mod sys {
                 headers.iter_mut().zip(ends).zip(&name_lens).enumerate()
             {
                 let msg = &mut header.msg_hdr;
-                msg.msg_name = name_at.wrapping_add(index).cast();
-                msg.msg_namelen = name_len;
-                msg.msg_iov = iov.wrapping_add(start);
-                msg.msg_iovlen = (end - start) as _;
+                if name_len > 0 {
+                    msg.msg_name = name_at.wrapping_add(index).cast();
+                    msg.msg_namelen = name_len;
+                }
+                msg.msg_iov = iov.wrapping_add(start * PARTS);
+                msg.msg_iovlen = ((end - start) * PARTS) as _;
                 if end - start > 1 {
                     segmented = true;
                     let segment = batch
                         .get(start)
-                        .and_then(|first| u16::try_from(first.payload.len()).ok())
+                        .and_then(|first| u16::try_from(first.wire_len()).ok())
                         .unwrap_or(u16::MAX);
                     msg.msg_control = control_at.wrapping_add(index).cast();
                     // SAFETY: CMSG_SPACE only computes a length.
@@ -355,19 +427,28 @@ mod sys {
         use std::net::UdpSocket as StdSocket;
         use std::time::Duration;
 
+        use concord_common::Datagram;
+
+        use super::super::SplitDatagram;
         use super::*;
 
-        #[allow(clippy::disallowed_methods, reason = "a loopback test pair")]
-        async fn exchange(gso: &UdpGso, payloads: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        #[allow(clippy::disallowed_methods, reason = "a loopback receiver")]
+        fn receiver() -> (StdSocket, SocketAddr) {
             let peer = StdSocket::bind("127.0.0.1:0").unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let dst = peer.local_addr().unwrap();
+            (peer, dst)
+        }
+
+        #[allow(clippy::disallowed_methods, reason = "a loopback test pair")]
+        async fn arrivals<const PARTS: usize>(
+            gso: &UdpGso,
+            peer: &StdSocket,
+            batch: &[impl Wire<PARTS>],
+        ) -> Vec<Vec<u8>> {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let batch: Vec<_> = payloads
-                .iter()
-                .map(|payload| Datagram { payload, dst })
-                .collect();
-            let mut rest = batch.as_slice();
+            socket.connect(peer.local_addr().unwrap()).await.unwrap();
+            let mut rest = batch;
             while !rest.is_empty() {
                 socket.writable().await.unwrap();
                 match send_udp_batch(&socket, rest, gso) {
@@ -377,12 +458,21 @@ mod sys {
                 }
             }
             let mut buf = [0u8; 65_536];
-            (0..payloads.len())
+            (0..batch.len())
                 .map(|_| {
                     let n = peer.recv(&mut buf).unwrap();
                     buf[..n].to_vec()
                 })
                 .collect()
+        }
+
+        async fn exchange(gso: &UdpGso, payloads: &[Vec<u8>]) -> Vec<Vec<u8>> {
+            let (peer, dst) = receiver();
+            let batch: Vec<_> = payloads
+                .iter()
+                .map(|payload| Datagram { payload, dst })
+                .collect();
+            arrivals(gso, &peer, &batch).await
         }
 
         fn payloads() -> Vec<Vec<u8>> {
@@ -409,7 +499,101 @@ mod sys {
             assert_eq!(exchange(&gso, &payloads).await, payloads);
         }
 
-        /// Refuses the first call with `errno` and records each call's segments per message.
+        #[tokio::test]
+        async fn split_datagrams_arrive_as_the_joined_ones_do_with_and_without_gso() {
+            let payloads = payloads();
+            for coalesce in [true, false] {
+                let gso = UdpGso(AtomicBool::new(coalesce));
+                let (peer, _) = receiver();
+                let batch: Vec<_> = payloads
+                    .iter()
+                    .enumerate()
+                    .map(|(index, payload)| {
+                        let (head, body) = payload.split_at(index % 3 * 11);
+                        SplitDatagram { head, body }
+                    })
+                    .collect();
+
+                assert_eq!(arrivals(&gso, &peer, &batch).await, payloads);
+                assert_eq!(gso.enabled(), coalesce);
+            }
+        }
+
+        type Message = (Vec<(usize, usize)>, Option<u16>);
+
+        /// Each message's iovecs as (address, length), and the segment size it asks for.
+        fn messages<const PARTS: usize>(batch: &[impl Wire<PARTS>]) -> Vec<Message> {
+            let mut messages = Vec::new();
+            send(batch, &UdpGso::default(), |headers| {
+                for header in headers.iter() {
+                    let msg = &header.msg_hdr;
+                    #[allow(clippy::unnecessary_cast, reason = "msg_iovlen is a c_int on musl")]
+                    let count = msg.msg_iovlen as usize;
+                    // SAFETY: `send` points the header at `count` iovecs that live across this call.
+                    let vectors = unsafe { std::slice::from_raw_parts(msg.msg_iov, count) };
+                    let vectors = vectors
+                        .iter()
+                        .map(|iovec| (iovec.iov_base as usize, iovec.iov_len))
+                        .collect();
+                    let segment = (!msg.msg_control.is_null()).then(|| {
+                        // SAFETY: a control `send` filled holds one header with a u16 of data.
+                        unsafe {
+                            let cmsg = libc::CMSG_FIRSTHDR(std::ptr::from_ref(msg));
+                            std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>())
+                        }
+                    });
+                    messages.push((vectors, segment));
+                }
+                Ok(headers.len())
+            })
+            .unwrap();
+            messages
+        }
+
+        fn at(bytes: &[u8]) -> (usize, usize) {
+            (bytes.as_ptr() as usize, bytes.len())
+        }
+
+        #[test]
+        fn a_whole_datagram_goes_as_one_iovec_of_its_own_bytes() {
+            let dst = "10.0.0.1:9".parse().unwrap();
+            let other = "10.0.0.1:10".parse().unwrap();
+            let [a, b, c, d] = [100, 100, 60, 100].map(|len| vec![0u8; len]);
+            let mut batch: Vec<_> = [&a, &b, &c].map(|payload| Datagram { payload, dst }).into();
+            batch.push(Datagram {
+                payload: &d,
+                dst: other,
+            });
+
+            assert_eq!(
+                messages(&batch),
+                [
+                    (vec![at(&a), at(&b), at(&c)], Some(100)),
+                    (vec![at(&d)], None)
+                ]
+            );
+        }
+
+        #[test]
+        fn a_split_datagram_goes_as_its_head_then_its_body_where_they_lie() {
+            let heads = [[1u8; 10], [2u8; 10]];
+            let bodies = [[3u8; 90], [4u8; 90]];
+            let batch: Vec<_> = heads
+                .iter()
+                .zip(&bodies)
+                .map(|(head, body)| SplitDatagram { head, body })
+                .collect();
+
+            assert_eq!(
+                messages(&batch),
+                [(
+                    vec![at(&heads[0]), at(&bodies[0]), at(&heads[1]), at(&bodies[1])],
+                    Some(100)
+                )]
+            );
+        }
+
+        /// Refuses the first call with `errno` and records each call's iovecs per message.
         fn refused_once(errno: i32, gso: &UdpGso) -> (io::Result<usize>, Vec<Vec<usize>>) {
             let dst = "10.0.0.1:9".parse().unwrap();
             let payloads = [[0u8; 100]; 4];
@@ -417,8 +601,16 @@ mod sys {
                 .iter()
                 .map(|payload| Datagram { payload, dst })
                 .collect();
+            refused_first(errno, gso, &batch)
+        }
+
+        fn refused_first<const PARTS: usize>(
+            errno: i32,
+            gso: &UdpGso,
+            batch: &[impl Wire<PARTS>],
+        ) -> (io::Result<usize>, Vec<Vec<usize>>) {
             let mut calls = Vec::new();
-            let sent = send(&batch, gso, |headers| {
+            let sent = send(batch, gso, |headers| {
                 #[allow(clippy::unnecessary_cast, reason = "msg_iovlen is a c_int on musl")]
                 let segments = headers
                     .iter()
@@ -452,6 +644,23 @@ mod sys {
             assert_eq!(sent.unwrap(), 4);
             assert_eq!(calls, [vec![4], vec![1, 1, 1, 1]]);
             assert!(!gso.enabled());
+        }
+
+        #[test]
+        fn split_datagrams_a_kernel_will_not_segment_are_sent_one_a_message() {
+            let body = [0u8; 90];
+            let batch = [SplitDatagram {
+                head: &[0u8; 10],
+                body: &body,
+            }; 4];
+            for (errno, keeps_gso) in [(libc::EMSGSIZE, true), (libc::EINVAL, false)] {
+                let gso = UdpGso::default();
+                let (sent, calls) = refused_first(errno, &gso, &batch);
+
+                assert_eq!(sent.unwrap(), 4);
+                assert_eq!(calls, [vec![8], vec![2, 2, 2, 2]]);
+                assert_eq!(gso.enabled(), keeps_gso);
+            }
         }
 
         #[test]
@@ -501,6 +710,25 @@ mod sys {
                     .all(|(_, from)| *from == peer.local_addr().unwrap())
             );
             got
+        }
+
+        #[allow(clippy::disallowed_methods, reason = "a loopback test pair")]
+        #[test]
+        fn the_next_length_is_that_of_the_datagram_a_receive_takes_next() {
+            let (socket, to) = receiver();
+            let peer = StdSocket::bind("127.0.0.1:0").unwrap();
+            let fd = socket.as_raw_fd();
+            assert_eq!(next_len_fd(fd).unwrap(), 0);
+            let lens = [3, 65_000, 0, 1];
+            for len in lens {
+                peer.send_to(&vec![7; len], to).unwrap();
+            }
+            let mut buf = vec![0; 65_536];
+            for len in lens {
+                assert_eq!(next_len_fd(fd).unwrap(), len);
+                assert_eq!(socket.recv(&mut buf).unwrap(), len);
+            }
+            assert_eq!(next_len_fd(fd).unwrap(), 0);
         }
 
         #[tokio::test]
@@ -574,9 +802,10 @@ mod sys {
 }
 
 /// One socket's batched datagram I/O. Linux and Android send with `sendmmsg`, coalescing
-/// runs to one destination with `UDP_SEGMENT`, and receive with `recvmmsg`; other platforms
-/// have neither call, so [`SENDS`](Self::SENDS) and [`RECEIVES`](Self::RECEIVES) are false
-/// there and every call returns `Unsupported`.
+/// runs to one destination with `UDP_SEGMENT`, and receive with `recvmmsg`; macOS receives
+/// with `recvmsg_x`, and sends with `sendmsg_x` on a connected socket only. Where
+/// [`SENDS`](Self::SENDS), [`SENDS_CONNECTED`](Self::SENDS_CONNECTED) or
+/// [`RECEIVES`](Self::RECEIVES) is false, the calls it stands for return `Unsupported`.
 #[derive(Debug, Default)]
 pub struct UdpBatch {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -586,8 +815,20 @@ pub struct UdpBatch {
 impl UdpBatch {
     /// Whether [`send`](Self::send) costs one call for several datagrams.
     pub const SENDS: bool = cfg!(any(target_os = "linux", target_os = "android"));
+    pub const SENDS_CONNECTED: bool = cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    ));
     /// Whether [`recv`](Self::recv) takes several datagrams in one call.
-    pub const RECEIVES: bool = cfg!(any(target_os = "linux", target_os = "android"));
+    pub const RECEIVES: bool = cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    ));
+    /// Whether WireGuard and OpenVPN read their own carrier socket with [`recv`](Self::recv);
+    /// narrower than [`RECEIVES`](Self::RECEIVES) because neither was measured on macOS.
+    pub const CARRIER_RECEIVES: bool = cfg!(any(target_os = "linux", target_os = "android"));
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -604,6 +845,16 @@ impl UdpBatch {
         sys::send_udp_batch(socket, batch, &self.gso)
     }
 
+    /// [`send`](Self::send) on a connected socket, for datagrams framed apart from their
+    /// payloads.
+    pub fn send_connected(
+        &self,
+        socket: &tokio::net::UdpSocket,
+        batch: &[SplitDatagram<'_>],
+    ) -> std::io::Result<usize> {
+        sys::send_udp_batch(socket, batch, &self.gso)
+    }
+
     /// [`send`](Self::send) for a socket whose readiness the caller tracks itself.
     pub fn send_std(
         &self,
@@ -613,7 +864,10 @@ impl UdpBatch {
         let fd = std::os::fd::AsRawFd::as_raw_fd(socket);
         sys::send_udp_batch_fd(fd, batch, &self.gso)
     }
+}
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+impl UdpBatch {
     /// Receives as many datagrams as `batch` asks for that are already queued, replacing
     /// what it held. `WouldBlock` clears the socket's read readiness, so the caller polls it
     /// again.
@@ -630,6 +884,37 @@ impl UdpBatch {
         batch: &mut concord_common::RecvBatch,
     ) -> std::io::Result<()> {
         sys::recv_udp_batch_fd(std::os::fd::AsRawFd::as_raw_fd(socket), batch)
+    }
+
+    /// The payload length of the datagram [`recv`](Self::recv) would take next, without taking
+    /// it; 0 when none is queued, or when the next one is empty.
+    pub fn next_len(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<usize> {
+        sys::next_len_fd(socket.as_raw_fd())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl UdpBatch {
+    /// Sends from the front of `batch` on a connected socket, at most [`UDP_BATCH`] datagrams,
+    /// none of them empty, and returns how many left. After an error some may have left too.
+    /// `WouldBlock` clears the socket's write readiness, so the caller polls it again.
+    pub fn send_connected(
+        &self,
+        socket: &tokio::net::UdpSocket,
+        batch: &[SplitDatagram<'_>],
+    ) -> std::io::Result<usize> {
+        darwin::send_udp_connected(socket, batch)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+impl UdpBatch {
+    pub fn send_connected(
+        &self,
+        _socket: &tokio::net::UdpSocket,
+        _batch: &[SplitDatagram<'_>],
+    ) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -650,7 +935,10 @@ impl UdpBatch {
     ) -> std::io::Result<usize> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+}
 
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+impl UdpBatch {
     pub fn recv(
         _socket: &tokio::net::UdpSocket,
         _batch: &mut concord_common::RecvBatch,
@@ -664,6 +952,10 @@ impl UdpBatch {
     ) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+
+    pub fn next_len<S>(_socket: &S) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 #[cfg(test)]
@@ -671,6 +963,39 @@ mod tests {
     use std::net::SocketAddr;
 
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "loopback sockets")]
+    async fn a_connected_batch_reaches_the_peer_whole_and_in_order() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(peer.local_addr().unwrap()).await.unwrap();
+        let bodies = [[1u8; 1200], [2; 1200], [3; 1200]];
+        let batch = bodies.each_ref().map(|body| SplitDatagram {
+            head: b"head",
+            body,
+        });
+        let io = UdpBatch::default();
+
+        let mut rest = &batch[..];
+        while !rest.is_empty() {
+            socket.writable().await.unwrap();
+            match io.send_connected(&socket, rest) {
+                Ok(sent) => rest = &rest[sent..],
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("{err}"),
+            }
+        }
+
+        let mut got = [0u8; 2048];
+        for body in &bodies {
+            let received = std::time::Duration::from_secs(10);
+            let received = tokio::time::timeout(received, peer.recv(&mut got));
+            let n = received.await.expect("nothing arrived").unwrap();
+            assert_eq!(got[..n], [&b"head"[..], body].concat());
+        }
+    }
 
     fn to(port: u16, lens: &[usize]) -> Vec<(Vec<u8>, SocketAddr)> {
         let dst = SocketAddr::from(([10, 0, 0, 1], port));
@@ -717,6 +1042,21 @@ mod tests {
     fn empty_datagrams_and_disabled_coalescing_go_one_per_message() {
         assert_eq!(messages(&to(1, &[0, 0, 5]), true), [1, 2, 3]);
         assert_eq!(messages(&to(1, &[5, 5, 5]), false), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_split_datagram_is_planned_by_its_whole_length() {
+        let (head, body) = ([0u8; 10], [0u8; 90]);
+        let split = |head, body| SplitDatagram { head, body };
+        let batch = [
+            split(&head[..], &body[..]),
+            split(&head[..], &body[..]),
+            split(&head[..], &body[..50]),
+            split(&head[..], &body[..]),
+        ];
+        let mut ends = [0; UDP_BATCH];
+        let count = plan(&batch, true, &mut ends);
+        assert_eq!(ends[..count], [3, 4]);
     }
 
     #[test]

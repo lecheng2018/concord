@@ -39,39 +39,38 @@ pub(crate) enum RuleSetSource {
     Local(Arc<HomeDir>, PathBuf),
 }
 
-pub(crate) async fn compile_rule_set(
+/// Runs `read` over the source, telling it whether an empty set is acceptable: a download
+/// must hold something, a file the user keeps need not.
+pub(crate) async fn read_rule_set<T: Send + 'static>(
     source: RuleSetSource,
-) -> Result<
-    (
-        Option<concord_group::Spilled>,
-        concord_rules::CompiledRuleSet,
-    ),
-    Failure,
-> {
+    read: fn(&[u8], bool) -> Result<T, concord_rules::CompileSetError>,
+) -> Result<(Option<concord_group::Spilled>, T), Failure> {
     on_parse_stack(move || match source {
         RuleSetSource::Downloaded(spilled) => {
             let mapped = spilled
                 .bytes_bounded(concord_common::budget::DEFAULT_RESOURCE_LIMIT)
                 .map_err(Failure::from)?;
-            let compiled =
-                concord_rules::compile_rule_set(&mapped, false).map_err(Failure::RuleSet)?;
+            let value = read(&mapped, false).map_err(Failure::RuleSet)?;
             drop(mapped);
-            Ok((Some(spilled), compiled))
+            Ok((Some(spilled), value))
         }
         RuleSetSource::Local(home, path) => {
             let bytes = home
                 .read_bounded(path, concord_common::budget::DEFAULT_RESOURCE_LIMIT)
                 .map_err(Failure::from)?;
-            let compiled =
-                concord_rules::compile_rule_set(&bytes, true).map_err(Failure::RuleSet)?;
-            Ok((None, compiled))
+            let value = read(&bytes, true).map_err(Failure::RuleSet)?;
+            Ok((None, value))
         }
     })
     .await?
 }
 
+/// A profile is the user's own file and is read whole.
 pub(crate) fn read_file(scope: &CallerScope, path: &str) -> Result<Vec<u8>, Failure> {
-    let limit = concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+    read_within(scope, path, u64::MAX)
+}
+
+fn read_within(scope: &CallerScope, path: &str, limit: u64) -> Result<Vec<u8>, Failure> {
     HomeDir::read_scoped(scope, path, limit).map_err(|source| Failure::Open {
         path: path.to_string(),
         source,
@@ -116,7 +115,7 @@ pub async fn check_config(
     on_parse_stack(move || {
         let raw = parse_raw(&read_file(&scope, &path)?).map_err(Failure::Config)?;
         let profile = apply::load(raw, &context).map_err(Failure::Config)?;
-        Ok(crate::views::warning_views(&profile, context.android))
+        Ok(crate::views::warning_views(&profile))
     })
     .await?
 }
@@ -189,7 +188,11 @@ pub async fn merge_profile(
 }
 
 pub async fn dump_rule_set(scope: CallerScope, path: String) -> Result<String, Failure> {
-    let bytes = read_file(&scope, &path)?;
+    let bytes = read_within(
+        &scope,
+        &path,
+        concord_common::budget::DEFAULT_RESOURCE_LIMIT,
+    )?;
     on_parse_stack(move || concord_rules::dump_mrs(&bytes))
         .await?
         .map_err(|errors| Failure::core(errors.join("\n")))
@@ -304,12 +307,18 @@ mod tests {
         let path = dir.path().join("config.yaml");
         std::fs::write(
             &path,
-            "inbound-tfo: true\ntun: {enable: true, congestion-controller: bbr3}\n",
+            "inbound-tfo: true\ntun: {enable: true, congestion-controller: bbr3}\n\
+             proxy-providers:\n  p:\n    type: inline\n    payload:\n      \
+             - {name: n, type: vmess, server: a.test, port: 1, uuid: u, cipher: auto, \
+             network: ws, ws-path: /p}\n",
         )
         .unwrap();
         let path = path.to_string_lossy().into_owned();
         let codes = |warnings: Vec<WarningView>| -> Vec<(String, &'static str)> {
-            warnings.into_iter().map(|w| (w.path, w.code)).collect()
+            warnings
+                .iter()
+                .map(|w| (w.path().to_string(), w.code()))
+                .collect()
         };
         let desktop = codes(
             check_config(
@@ -322,6 +331,7 @@ mod tests {
         );
         assert!(desktop.contains(&("inbound-tfo".into(), "unsupported_key")));
         assert!(desktop.contains(&("tun.congestion-controller".into(), "not_applied")));
+        assert!(desktop.contains(&("proxy-providers.p[0]".into(), "proxy_option")));
         let android = codes(
             check_config(
                 CallerScope::Standalone,
@@ -343,6 +353,30 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_profile_of_any_size_is_read_and_a_rule_set_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.yaml");
+        let mut text = vec![b'#'; concord_common::budget::DEFAULT_RESOURCE_LIMIT as usize];
+        text.extend_from_slice(b"\nmode: rule\n");
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_string_lossy().into_owned();
+
+        let issue = validate_config(
+            CallerScope::Standalone,
+            path.clone(),
+            LoadContext::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(issue, None);
+        let rule_set = dump_rule_set(CallerScope::Standalone, path)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(rule_set.contains("length limit exceeded"), "{rule_set}");
     }
 
     #[test]
@@ -474,9 +508,12 @@ mod tests {
                 .is_some()
         );
         assert!(
-            compile_rule_set(RuleSetSource::Local(elevated_home.clone(), ok_yaml.clone()))
-                .await
-                .is_ok()
+            read_rule_set(
+                RuleSetSource::Local(elevated_home.clone(), ok_yaml.clone()),
+                concord_rules::compile_rule_set,
+            )
+            .await
+            .is_ok()
         );
 
         // Unprivileged embedded mode and Standalone mode keep external-path support.
@@ -521,9 +558,12 @@ mod tests {
             );
             assert!(configured_proxy(&elevated_home, bad, "p1").is_err());
             assert!(
-                compile_rule_set(RuleSetSource::Local(elevated_home.clone(), bad.clone()))
-                    .await
-                    .is_err()
+                read_rule_set(
+                    RuleSetSource::Local(elevated_home.clone(), bad.clone()),
+                    concord_rules::compile_rule_set,
+                )
+                .await
+                .is_err()
             );
         }
         assert!(

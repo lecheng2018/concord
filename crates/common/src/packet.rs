@@ -251,7 +251,9 @@ pub trait PacketSession: Send + Sync {
     }
 
     /// True when [`poll_recv_batch`](Self::poll_recv_batch) takes several datagrams for
-    /// the cost of one `poll_recv`.
+    /// the cost of one `poll_recv`. A session that says so implements
+    /// [`next_recv_len`](Self::next_recv_len) too: without it, a TUN reply source reads only
+    /// while the slot pool has room for the longest reply.
     fn recv_batches(&self) -> bool {
         false
     }
@@ -265,6 +267,12 @@ pub trait PacketSession: Send + Sync {
         _batch: &mut RecvBatch,
     ) -> Poll<io::Result<()>> {
         Poll::Ready(Err(io::Error::from(io::ErrorKind::Unsupported)))
+    }
+
+    /// The payload length of the datagram [`poll_recv_batch`](Self::poll_recv_batch) would
+    /// take next, without taking it; 0 when none is queued or the next one is empty.
+    fn next_recv_len(&self) -> io::Result<usize> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
     /// Moves the session's socket readiness to `watcher` when the session has one socket of
@@ -311,6 +319,8 @@ pub struct Datagram<'a> {
 
 /// Room for one datagram of any size.
 pub const RECV_SLOT: usize = 65_536;
+// Darwin's `recvmsg_x` clips a datagram to its buffer without setting `MSG_TRUNC`.
+const _: () = assert!(RECV_SLOT > u16::MAX as usize);
 const RECV_MIN: usize = 8;
 pub const RECV_MAX: usize = 32;
 

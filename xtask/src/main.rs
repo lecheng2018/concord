@@ -5,6 +5,8 @@ mod default_features;
 mod dist;
 #[cfg(test)]
 mod doc_paths;
+#[cfg(test)]
+mod fuzz_lock;
 mod go;
 mod h2_tests;
 mod internal_marks;
@@ -14,6 +16,7 @@ mod mihomo_keys;
 #[cfg(test)]
 mod mitm_fixtures;
 mod module_corpus;
+mod module_marks;
 mod public_suffix;
 #[cfg(test)]
 mod public_tree;

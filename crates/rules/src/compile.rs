@@ -2,6 +2,7 @@ use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use concord_common::domain::lowercase;
 use concord_common::{InboundKind, Network};
 use concord_config::filter::{Matcher, compile_pattern};
 use concord_config::mitm::{delegatable_within_nfa_limit, regex_source};
@@ -18,7 +19,6 @@ use crate::payload::cond_payload;
 use crate::program::{CompileEnv, CompileError, Demands, RouteProgram};
 use crate::ruleset::RuleSetHandle;
 use crate::runs::{CompiledUrl, UrlNode, UrlSlots};
-use crate::text::go_lower;
 
 mod classical;
 mod list;
@@ -87,7 +87,7 @@ enum CompileMode<'s> {
 struct Cx<'e> {
     env: &'e CompileEnv,
     targets: Vec<Box<str>>,
-    target_ids: HashMap<String, u16>,
+    target_ids: HashMap<String, u32>,
     sub_ids: HashMap<&'e str, u32>,
     empty_sub: u32,
     demands: Demands,
@@ -155,17 +155,30 @@ impl<'e> Cx<'e> {
                 line: loc.line.to_string(),
                 name: name.to_string(),
             })?;
-        if handle.behavior() == Behavior::Classical && !self.is_program() {
-            return Err(loc.invalid("classical rule sets cannot reference classical rule sets"));
+        if !self.is_program() {
+            match handle.declared() {
+                Some(Behavior::Domain | Behavior::IpCidr) => {}
+                Some(Behavior::Classical) => {
+                    return Err(
+                        loc.invalid("classical rule sets cannot reference classical rule sets")
+                    );
+                }
+                // Its content may turn out classical, which could then refer back.
+                None => {
+                    return Err(loc.invalid(
+                        "a classical rule set can only reference a rule set that declares behavior domain or ipcidr",
+                    ));
+                }
+            }
         }
         Ok(handle.clone())
     }
 
-    fn intern(&mut self, target: &str) -> Result<u16, CompileError> {
+    fn intern(&mut self, target: &str) -> Result<u32, CompileError> {
         if let Some(id) = self.target_ids.get(target) {
             return Ok(*id);
         }
-        let id = u16::try_from(self.targets.len()).map_err(|_| CompileError::TooManyTargets)?;
+        let id = u32::try_from(self.targets.len()).map_err(|_| CompileError::TooManyTargets)?;
         self.targets.push(target.into());
         self.target_ids.insert(target.to_string(), id);
         Ok(id)
@@ -259,7 +272,7 @@ fn compile_from<D: Borrow<RuleDef>>(
     } = cx;
     let mut classical: Vec<Arc<RuleSetHandle>> = Vec::new();
     for (handle, _, _) in &rule_sets {
-        if handle.behavior() == Behavior::Classical
+        if matches!(handle.declared(), None | Some(Behavior::Classical))
             && !classical.iter().any(|known| Arc::ptr_eq(known, handle))
         {
             classical.push(handle.clone());
@@ -268,7 +281,7 @@ fn compile_from<D: Borrow<RuleDef>>(
     let pass_target = targets
         .iter()
         .position(|name| &**name == "PASS")
-        .map(|i| i as u16);
+        .map(|i| i as u32);
     Ok(RouteProgram {
         progs: progs.into_boxed_slice(),
         sub_rule_names: sub_rules.keys().map(|name| name.as_str().into()).collect(),
@@ -346,7 +359,7 @@ fn ip_view(cx: &mut Cx<'_>, src: bool, resolves: bool) {
 }
 
 fn wildcard(pattern: &str) -> ProcessMode {
-    ProcessMode::Wildcard(go_lower(pattern).into_bytes().into())
+    ProcessMode::Wildcard(lowercase(pattern).as_bytes().into())
 }
 
 /// A rule set holds no `SCRIPT`; each script gets one index however many rules name it.

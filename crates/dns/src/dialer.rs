@@ -16,6 +16,7 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::msg::MAX_MESSAGE_BYTES;
 use crate::resolver::{DNS_TIMEOUT, Group};
 
 /// The name `respect-rules` hands to `UpstreamDialer`: the route the rules pick
@@ -38,9 +39,23 @@ pub trait UpstreamDialer: Send + Sync {
     /// interface to bind the upstream's socket to, as `#en0` does.
     fn knows(&self, via: &str) -> bool;
 
-    async fn connect(&self, via: &str, target: &Address) -> io::Result<BoxStream>;
+    /// A connection to `target`, which may be a name: where it has to be an address, `lookup`
+    /// gives one.
+    async fn connect(
+        &self,
+        via: &str,
+        target: &Address,
+        lookup: &dyn UpstreamLookup,
+    ) -> io::Result<BoxStream>;
 
     async fn bind_udp(&self, via: &str, target: &Address) -> io::Result<Arc<dyn PacketSession>>;
+}
+
+/// How the name of an upstream is looked up: with default-nameserver, never the upstream.
+#[async_trait]
+pub trait UpstreamLookup: Send + Sync {
+    /// `target` with an address in place of its name.
+    async fn lookup(&self, target: &Address) -> io::Result<Address>;
 }
 
 tokio::task_local! {
@@ -150,20 +165,23 @@ impl UdpLink {
         }
     }
 
-    pub(crate) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+    /// One datagram into `buf`, replacing what it holds.
+    pub(crate) async fn recv(&self, buf: &mut Vec<u8>) -> io::Result<()> {
+        buf.clear();
         match self {
-            UdpLink::Socket(sock) => sock.recv(buf).await,
+            UdpLink::Socket(sock) => {
+                buf.reserve(MAX_MESSAGE_BYTES);
+                sock.recv_buf(buf).await.map(drop)
+            }
             UdpLink::Session { session, peer } => loop {
                 let (packet, src) = recv_packet(session.as_ref()).await?;
                 if !same_peer(&src, *peer) {
                     continue;
                 }
                 let data = packet.as_slice();
-                let n = data.len().min(buf.len());
-                if let (Some(out), Some(src)) = (buf.get_mut(..n), data.get(..n)) {
-                    out.copy_from_slice(src);
-                }
-                return Ok(n);
+                let n = data.len().min(MAX_MESSAGE_BYTES);
+                buf.extend_from_slice(data.get(..n).unwrap_or_default());
+                return Ok(());
             },
         }
     }
@@ -269,17 +287,20 @@ impl Connector {
         opts
     }
 
+    fn bootstrap_lookup(&self, cx: Cx) -> Bootstrap<'_> {
+        Bootstrap {
+            connector: self,
+            cx,
+            through: through(),
+        }
+    }
+
     pub(crate) async fn tcp(&self, host: &str, port: u16, cx: Cx) -> io::Result<BoxStream> {
         let dialer = self.dialer();
+        let lookup = self.bootstrap_lookup(cx);
         if let Some((dialer, name)) = self.tunnel(&dialer, None)? {
-            let target = match &self.via {
-                Via::Rules => {
-                    let ip = self.resolve(host, cx).await?;
-                    Address::Socket(SocketAddr::new(first_ip(&ip)?, port))
-                }
-                _ => Address::new(host, port),
-            };
-            return passing(&name, dialer.connect(&name, &target)).await;
+            let target = Address::new(host, port);
+            return passing(&name, dialer.connect(&name, &target, &lookup)).await;
         }
         let ips = self.resolve(host, cx).await?;
         let opts = self.opts();
@@ -288,7 +309,8 @@ impl Connector {
             let peer = SocketAddr::new(ip, port);
             let dialed = match self.tunnel(&dialer, Some(peer))? {
                 Some((dialer, name)) => {
-                    passing(&name, dialer.connect(&name, &Address::Socket(peer))).await
+                    let target = Address::Socket(peer);
+                    passing(&name, dialer.connect(&name, &target, &lookup)).await
                 }
                 None => {
                     let dialed = self.shared.sockets.connect_tcp(peer, &opts).await;
@@ -338,6 +360,26 @@ impl Connector {
         // than the whole query timeout, and the next upstream gets its turn.
         sock.connect(peer).await?;
         Ok(UdpLink::Socket(sock))
+    }
+}
+
+struct Bootstrap<'a> {
+    connector: &'a Connector,
+    cx: Cx,
+    /// What the query had gone through before the outbound that asks: the lookup is not
+    /// made through that one.
+    through: Arc<[Arc<str>]>,
+}
+
+#[async_trait]
+impl UpstreamLookup for Bootstrap<'_> {
+    async fn lookup(&self, target: &Address) -> io::Result<Address> {
+        let Address::Domain(host, port) = target else {
+            return Ok(target.clone());
+        };
+        let resolved = self.connector.resolve(host, self.cx);
+        let ips = THROUGH.scope(self.through.clone(), resolved).await?;
+        Ok(Address::Socket(SocketAddr::new(first_ip(&ips)?, *port)))
     }
 }
 

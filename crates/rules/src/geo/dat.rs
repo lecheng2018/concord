@@ -5,8 +5,8 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use aho_corasick::AhoCorasick;
 use concord_common::budget::{BudgetExceeded, check_slice_len};
 use prost::Message as _;
-use regex::Regex;
 
+use super::regexes::SiteRegexes;
 use crate::domain_set::{DomainSet, DomainSetBuilder};
 
 #[derive(Debug, thiserror::Error)]
@@ -128,6 +128,8 @@ fn read_entry<R: Read + Seek>(reader: R, code: &str, limit: u64) -> Result<GeoSi
         .seek(SeekFrom::Start(start))
         .map_err(DatError::Read)?;
     let wanted_code = code.to_lowercase();
+    // Counted here: `stream_position` is a seek system call for every category passed over.
+    let mut position = start;
     loop {
         let mut tag = [0u8; 1];
         match reader.read(&mut tag) {
@@ -138,11 +140,12 @@ fn read_entry<R: Read + Seek>(reader: R, code: &str, limit: u64) -> Result<GeoSi
         if tag[0] != 10 {
             return Err(DatError::Invalid);
         }
-        let (length, _) = read_varint(&mut reader)?;
-        let entry_pos = reader.stream_position().map_err(DatError::Read)?;
+        let (length, length_bytes) = read_varint(&mut reader)?;
+        let entry_pos = position + 1 + length_bytes as u64;
         if length > end.saturating_sub(entry_pos) {
             return Err(DatError::Invalid);
         }
+        position = entry_pos + length;
         let mut inner_tag = [0u8; 1];
         reader
             .read_exact(&mut inner_tag)
@@ -209,7 +212,7 @@ struct SiteAccumulator<'a> {
     polarity: MatchPolarity,
     builder: DomainSetBuilder,
     plain: Vec<Box<str>>,
-    regexes: Vec<Regex>,
+    regexes: SiteRegexes,
     count: usize,
 }
 
@@ -220,7 +223,7 @@ impl<'a> SiteAccumulator<'a> {
             polarity,
             builder: DomainSetBuilder::new(),
             plain: Vec::new(),
-            regexes: Vec::new(),
+            regexes: SiteRegexes::default(),
             count: 0,
         }
     }
@@ -243,7 +246,7 @@ impl<'a> SiteAccumulator<'a> {
         };
         match domain.kind {
             KIND_PLAIN => self.plain.push(domain.value.into_boxed_str()),
-            KIND_REGEX => self.regexes.push(Regex::new(&domain.value).map_err(|err| {
+            KIND_REGEX => self.regexes.push(&domain.value).map_err(|err| {
                 let reason = match err {
                     regex::Error::CompiledTooBig(limit) => {
                         format!("compiles to more than {limit} bytes")
@@ -251,10 +254,10 @@ impl<'a> SiteAccumulator<'a> {
                     _ => "syntax error".to_owned(),
                 };
                 invalid("Regex", reason)
-            })?),
+            })?,
             KIND_DOMAIN => self
                 .builder
-                .insert(&format!("+.{}", domain.value))
+                .insert(&["+.", &domain.value].concat())
                 .map_err(|err| invalid("Domain", err.reason.to_string()))?,
             KIND_FULL => self
                 .builder
@@ -286,7 +289,7 @@ pub struct SiteMatcher {
     set: Option<DomainSet>,
     plain: Vec<Box<str>>,
     plain_index: Option<AhoCorasick>,
-    regexes: Vec<Regex>,
+    regexes: SiteRegexes,
     count: usize,
     polarity: MatchPolarity,
 }
@@ -310,7 +313,7 @@ impl SiteMatcher {
             Some(index) => index.is_match(host),
             None => self.plain.iter().any(|p| host.contains(&**p)),
         };
-        plain || self.regexes.iter().any(|re| re.is_match(host))
+        plain || self.regexes.is_match(host)
     }
 
     pub fn count(&self) -> usize {
@@ -344,6 +347,27 @@ pub(crate) mod testing {
         write_varint(&mut out, body.len() as u64);
         out.extend_from_slice(&body);
         out
+    }
+
+    pub(crate) fn regexes_by_category(mut database: &[u8]) -> Vec<(String, Vec<String>)> {
+        let mut categories = Vec::new();
+        while let Some((&tag, mut rest)) = database.split_first() {
+            assert_eq!(tag, 10);
+            let (length, _) = read_varint(&mut rest).unwrap();
+            let (body, next) = rest.split_at(usize::try_from(length).unwrap());
+            database = next;
+            let entry = GeoSiteEntry::decode(body).unwrap();
+            let patterns: Vec<String> = entry
+                .domain
+                .into_iter()
+                .filter(|domain| domain.kind == KIND_REGEX)
+                .map(|domain| domain.value)
+                .collect();
+            if !patterns.is_empty() {
+                categories.push((entry.country_code, patterns));
+            }
+        }
+        categories
     }
 }
 

@@ -1285,8 +1285,8 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     std::fs::write(rp_sub.join("list.yaml"), rule_body).unwrap();
     let def = RuleProviderDef {
         name: "rp1".into(),
-        behavior: RuleBehavior::Domain,
-        format: RuleFormat::Yaml,
+        behavior: Some(RuleBehavior::Domain),
+        format: Some(RuleFormat::Yaml),
         source: RuleSource::File {
             path: "rp/sub/list.yaml".into(),
         },
@@ -1564,7 +1564,7 @@ async fn an_empty_profile_file_changes_nothing() {
     std::fs::write(&empty, "").unwrap();
 
     let file = engine
-        .read_profile_file(empty.to_str().unwrap().to_string(), 1024)
+        .read_profile_file(empty.to_str().unwrap().to_string())
         .await
         .unwrap();
     let refused = engine
@@ -1584,7 +1584,7 @@ async fn a_profile_read_before_the_home_switched_is_refused() {
     let profile = home.path().join("next.yaml");
     std::fs::write(&profile, "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n").unwrap();
     let file = engine
-        .read_profile_file(profile.to_str().unwrap().to_string(), 1024)
+        .read_profile_file(profile.to_str().unwrap().to_string())
         .await
         .unwrap();
     let other = tempfile::tempdir().unwrap();
@@ -2489,4 +2489,36 @@ pub(super) fn block_index(index: &std::path::Path) -> std::path::PathBuf {
 pub(super) fn unblock_index(index: &std::path::Path, aside: &std::path::Path) {
     std::fs::remove_dir(index).unwrap();
     std::fs::rename(aside, index).unwrap();
+}
+
+#[tokio::test]
+async fn a_rule_set_of_undeclared_behavior_serves_as_an_ip_list() {
+    let (engine, _, home) = running(
+        "sniffer:\n  enable: true\n  sniff: {HTTP: {}}\n  skip-dst-address: ['rule-set:any']\n\
+         rule-providers:\n  any: {type: file, path: any.list}\n\
+         rules:\n  - MATCH,DIRECT\n",
+    )
+    .await;
+    let view = || engine.providers().get("any").unwrap();
+    assert_eq!((view().behavior, view().format), ("", ""));
+    std::fs::write(home.path().join("any.list"), "10.0.0.0/8\n").unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while (view().behavior, view().format, view().count) != ("ipcidr", "text", 1) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the file is read as ipcidr");
+}
+
+#[tokio::test]
+async fn inspecting_a_rule_set_names_its_type_and_compiles_nothing() {
+    let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let rules = home.path().join("providers/rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("ips"), "10.0.0.0/8\n").unwrap();
+    let info = engine.inspect_rule_set("ips", "").await.unwrap();
+    assert_eq!((info.behavior, info.format), ("ipcidr", "text"));
+    assert!(!rules.join("ips.mrs").exists());
+    assert!(engine.inspect_rule_set("../ips", "").await.is_err());
 }

@@ -14,12 +14,15 @@ use concord_common::{
     Address, BoxRead, BoxStream, BoxWrite, ConnEnd, ConnFailure, ConnMeta, ConnRecord, ConnStep,
     EndReason, FlowMeta, InboundInfo, InboundKind, Network, Stream,
 };
+use concord_dns::UpstreamLookup;
 use concord_group::Touch;
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome, relay};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, timeout_at};
+use tokio_util::future::FutureExt as _;
 use tokio_util::sync::WaitForCancellationFutureOwned;
 
+use crate::dns_upstream::{upstream_target, wants_address};
 use crate::flow::{FlowState, MeshUse, pre_handle};
 use crate::intercept::Offer;
 use crate::route::{Decision, route};
@@ -58,8 +61,8 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
         head,
         remote,
         decision,
-    })) = closing
-        .run_until_cancelled(set_up(&inner, &runtime, meta, stream, accepted))
+    })) = set_up(&inner, &runtime, meta, stream, accepted)
+        .with_cancellation_token(&closing)
         .await
     else {
         return;
@@ -214,11 +217,11 @@ async fn dial_reading_first_bytes(
     until: Instant,
 ) -> Result<(BoxStream, Decision), FailedDial> {
     let live = runtime.live();
-    let dialing = dial_traced(inner, runtime, flow, &live);
+    // Pinned before the branch: moved into one arm or the other, it would be held twice.
+    let mut dialing = pin!(dial_traced(inner, runtime, flow, &live));
     if !head.is_empty() {
         return dialing.await;
     }
-    let mut dialing = pin!(dialing);
     let mut first = Vec::new();
     let dialed = {
         let mut reading = pin!(read_first_bytes(stream, &mut first, until));
@@ -307,6 +310,16 @@ pub(crate) async fn dial_decided(
     decision: Decision,
 ) -> Result<(BoxStream, Decision), FailedDial> {
     let dst = stream_target(runtime, flow, &decision);
+    dial_to(inner, runtime, flow, decision, dst).await
+}
+
+async fn dial_to(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    flow: &mut FlowState,
+    decision: Decision,
+    dst: Address,
+) -> Result<(BoxStream, Decision), FailedDial> {
     flow.timing.mark(ConnStep::DialStart);
     let (dialed, queries) = traced(async {
         if decision.smart {
@@ -453,10 +466,13 @@ pub(crate) struct Own<'a> {
     pub proxy: Option<&'a str>,
     pub mesh_use: MeshUse,
     pub live: LiveOptions,
+    /// Set for a DNS upstream's connection, the one kind that may be given an address for its
+    /// name.
+    pub lookup: Option<&'a dyn UpstreamLookup>,
 }
 
 impl Own<'_> {
-    fn flow(&self, network: Network, runtime: &Runtime) -> io::Result<FlowState> {
+    pub(crate) fn flow(&self, network: Network, runtime: &Runtime) -> io::Result<FlowState> {
         let mut flow = inner_flow(self.target, network, self.proxy);
         flow.mesh_use = self.mesh_use;
         pre_handle(&mut flow, &runtime.dns).map_err(concord_common::io_error)?;
@@ -472,7 +488,25 @@ pub(crate) async fn dial_inner(
     own: Own<'_>,
 ) -> io::Result<(BoxStream, Box<[Arc<str>]>)> {
     let mut flow = own.flow(Network::Tcp, runtime)?;
-    let (remote, decision) = dial_traced(inner, runtime, &mut flow, &own.live)
+    let mut decision = route_traced(runtime, &mut flow, &own.live).await?;
+    if let Some(lookup) = own.lookup
+        && wants_address(runtime, &flow, &decision)
+    {
+        // Routed afresh, so that a group picks by the address as mihomo's does
+        // (`tunnel/dns_dialer.go`).
+        let address = lookup.lookup(own.target).await?;
+        let aimed = Own {
+            target: &address,
+            ..own
+        };
+        flow = aimed.flow(Network::Tcp, runtime)?;
+        decision = route_traced(runtime, &mut flow, &own.live).await?;
+    }
+    let dst = match own.lookup {
+        Some(_) => upstream_target(runtime, &mut flow, &decision),
+        None => stream_target(runtime, &mut flow, &decision),
+    };
+    let (remote, decision) = dial_to(inner, runtime, &mut flow, decision, dst)
         .await
         .map_err(|failed| failed.error)?;
     tracing::info!("{}", decision.match_text(&flow, &own.live));
@@ -752,3 +786,53 @@ impl AsyncWrite for MeteredWrite {
 }
 
 use std::future::Future;
+
+#[cfg(test)]
+mod tests {
+    use concord_common::NullSink;
+    use concord_net::LoopbackGuard;
+
+    use super::*;
+    use crate::runtime::Tunnel;
+    use crate::table::ConnTable;
+    use crate::udp::tests::lifecycle::{GateOutbound, test_runtime};
+
+    /// A flow's task is as large as the largest future it holds, for as long as it relays.
+    #[tokio::test]
+    async fn a_flow_holds_its_setup_and_its_dial_once() {
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+        let inner = tunnel.inner().clone();
+        let runtime = test_runtime(&tunnel, &inner, GateOutbound::arc(false, []));
+        let live = runtime.live();
+        let stream = || -> BoxStream { Box::new(tokio::io::duplex(1).0) };
+        let target = Address::new("a.example", 443);
+        let mut flow = inner_flow(&target, Network::Tcp, None);
+        let (for_set_up, for_handle) = (flow.meta.clone(), flow.meta.clone());
+
+        let dial = size_of_val(&dial_traced(&inner, &runtime, &mut flow, &live));
+        let (mut client, mut head) = (stream(), Bytes::new());
+        let racing = size_of_val(&dial_reading_first_bytes(
+            &inner,
+            &runtime,
+            &mut flow,
+            &mut client,
+            &mut head,
+            Instant::now(),
+        ));
+        assert!(racing < dial + 1024, "{racing} bytes for a dial of {dial}");
+
+        let setting_up = size_of_val(&set_up(
+            &inner,
+            &runtime,
+            for_set_up,
+            stream(),
+            Instant::now(),
+        ));
+        let handled = size_of_val(&handle(inner.clone(), for_handle, stream()));
+        assert!(
+            handled < setting_up + 2048,
+            "{handled} bytes for a setup of {setting_up}"
+        );
+    }
+}

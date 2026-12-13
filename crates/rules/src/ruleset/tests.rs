@@ -21,7 +21,7 @@ fn strings(items: &[&str]) -> Vec<String> {
 }
 
 fn domain_set(domains: &[&str]) -> RuleSet {
-    RuleSet::from_entries(Behavior::Domain, &strings(domains), &env()).set
+    RuleSet::from_entries(Behavior::Domain, strings(domains), &env()).set
 }
 
 fn host_matches(set: &RuleSet, host: &str) -> bool {
@@ -595,7 +595,7 @@ fn handles_swap_without_new_references() {
         &handle,
         &store.declare("ads", Behavior::IpCidr)
     ));
-    assert_eq!(handle.behavior(), Behavior::Domain);
+    assert_eq!(handle.declared(), Some(Behavior::Domain));
     let geo = GeoStore::new(".");
     assert!(!handle.match_domain("ads.example.com", &geo));
     assert!(handle.store(domain_set(&["+.example.com"])));

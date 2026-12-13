@@ -26,13 +26,17 @@ use time::{Duration, OffsetDateTime};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+mod resumption;
+
+use resumption::Sessions;
+
 pub const CERT_FILE_NAME: &str = "ca.crt";
 pub const KEY_FILE_NAME: &str = "ca.key";
 pub const AUTHORITY_DIR: &str = "mitm";
 
 const CA_VALIDITY: Duration = Duration::days(10 * 365);
-const LEAF_VALIDITY: Duration = Duration::days(365);
-const LEAF_RENEWAL: Duration = Duration::days(30);
+const LEAF_VALIDITY: Duration = Duration::days(45);
+const LEAF_RENEWAL: Duration = Duration::days(15);
 const BACKDATE: Duration = Duration::hours(1);
 const MAX_COMMON_NAME: usize = 64;
 
@@ -76,6 +80,9 @@ struct Leaf {
     der: CertificateDer<'static>,
     issued: OffsetDateTime,
     expires: OffsetDateTime,
+    number: usize,
+    /// One for each protocol list the leaf was served with.
+    configs: Mutex<Vec<Arc<ServerConfig>>>,
 }
 
 #[derive(Default)]
@@ -152,8 +159,8 @@ pub struct Ca {
     inflight: Mutex<HashMap<String, watch::Receiver<Option<LeafOutcome>>>>,
     cache_size: AtomicUsize,
     retired: CancellationToken,
-    #[cfg(test)]
-    issue_count: AtomicUsize,
+    sessions: Sessions,
+    next_leaf: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -204,20 +211,43 @@ impl Ca {
         self.retired.cancel();
     }
 
+    /// Makes the next handshake of every client a full one; the leaves already signed are kept.
+    fn forget_sessions(&self) {
+        // The store goes first, or a config built between the two steps stays cached on the old one.
+        self.sessions.forget();
+        for (leaf, _) in lock(&self.leaves).leaves.values() {
+            lock(&leaf.configs).clear();
+        }
+    }
+
     /// Signs a leaf for `host` as the engine would for a client, so that the
     /// host can check whether its trust store accepts the CA's leaves.
     pub fn issue_pem(&self, host: &str) -> Result<String, CaError> {
         Ok(encode_certificate(&self.leaf(host)?.der))
     }
 
-    pub async fn server_config_async(
+    pub(crate) async fn server_config_async(
         self: &Arc<Self>,
         host: &str,
         alpn: &[&str],
         tasks: &concord_common::Tasks,
     ) -> Result<Arc<ServerConfig>, CaError> {
         let leaf = self.leaf_async(host, tasks).await?;
-        self.build_server_config(&leaf, alpn)
+        self.server_config(&leaf, alpn)
+    }
+
+    fn server_config(&self, leaf: &Leaf, alpn: &[&str]) -> Result<Arc<ServerConfig>, CaError> {
+        let mut configs = lock(&leaf.configs);
+        let wanted = || alpn.iter().map(|proto| proto.as_bytes());
+        if let Some(config) = configs
+            .iter()
+            .find(|config| config.alpn_protocols.iter().map(Vec::as_slice).eq(wanted()))
+        {
+            return Ok(config.clone());
+        }
+        let config = self.build_server_config(leaf, alpn)?;
+        configs.push(config.clone());
+        Ok(config)
     }
 
     fn build_server_config(
@@ -231,6 +261,7 @@ impl Ca {
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(FixedCert(leaf.certified.clone())));
         config.alpn_protocols = alpn.iter().map(|proto| proto.as_bytes().to_vec()).collect();
+        config.session_storage = self.sessions.of_leaf(leaf.number);
         Ok(Arc::new(config))
     }
 
@@ -240,7 +271,7 @@ impl Ca {
 
     fn cache_leaf(&self, host: String, leaf: Arc<Leaf>) {
         let size = match self.cache_size.load(Ordering::Relaxed) {
-            0 => crate::limits::DESKTOP_CERTIFICATE_CACHE as usize,
+            0 => crate::limits::DEFAULT_CERTIFICATE_CACHE as usize,
             size => size,
         };
         lock(&self.leaves).insert(host, leaf, size);
@@ -305,8 +336,7 @@ impl Ca {
     }
 
     fn issue(&self, host: &str, now: OffsetDateTime) -> Result<Leaf, CaError> {
-        #[cfg(test)]
-        self.issue_count.fetch_add(1, Ordering::SeqCst);
+        let number = self.next_leaf.fetch_add(1, Ordering::SeqCst);
         let mut params = CertificateParams::default();
         params.serial_number = Some(random_serial());
         params.not_before = (now - BACKDATE).max(self.not_before);
@@ -338,6 +368,8 @@ impl Ca {
             der,
             issued: now,
             expires: params.not_after,
+            number,
+            configs: Mutex::default(),
         })
     }
 }
@@ -430,10 +462,10 @@ fn parse_ca(cert_pem: &str, key_pem: &str) -> Result<Ca, CaError> {
         },
         leaves: Mutex::default(),
         inflight: Mutex::default(),
-        cache_size: AtomicUsize::new(crate::limits::DESKTOP_CERTIFICATE_CACHE as usize),
+        cache_size: AtomicUsize::new(crate::limits::DEFAULT_CERTIFICATE_CACHE as usize),
         retired: CancellationToken::new(),
-        #[cfg(test)]
-        issue_count: AtomicUsize::new(0),
+        sessions: Sessions::new(),
+        next_leaf: AtomicUsize::new(0),
     })
 }
 
@@ -525,7 +557,7 @@ impl Authority {
                 pinned: leave.child_token(),
             }),
             state_lock: Mutex::new(0),
-            cache_size: AtomicUsize::new(crate::limits::DESKTOP_CERTIFICATE_CACHE as usize),
+            cache_size: AtomicUsize::new(crate::limits::DEFAULT_CERTIFICATE_CACHE as usize),
         }
     }
 
@@ -599,6 +631,15 @@ impl Authority {
         host: Option<HostPin>,
     ) {
         self.put_in_force(prepared, Some(section), host);
+        self.forget_sessions();
+    }
+
+    /// For whenever the host applies or drops a section, so that a client which has stopped
+    /// trusting the CA is asked to check a certificate again.
+    pub(crate) fn forget_sessions(&self) {
+        if let Some(ca) = self.state.load().ca.ready() {
+            ca.forget_sessions();
+        }
     }
 
     pub(crate) fn set_host(&self, host: HostPin) {
@@ -728,6 +769,7 @@ mod tests {
     use x509_parser::prelude::FromDer;
 
     use super::*;
+    use rustls::server::StoresServerSessions;
 
     fn home() -> (tempfile::TempDir, Arc<HomeDir>) {
         let dir = tempfile::tempdir().unwrap();
@@ -989,7 +1031,7 @@ mod tests {
         for leaf in &results[1..] {
             assert!(Arc::ptr_eq(&results[0], leaf));
         }
-        assert_eq!(ca.issue_count.load(Ordering::SeqCst), 1);
+        assert_eq!(ca.next_leaf.load(Ordering::SeqCst), 1);
         assert!(lock(&ca.inflight).is_empty());
         verifies_leaf(&ca, "coalesce.example.test", &results[0].der);
 
@@ -1035,6 +1077,8 @@ mod tests {
             der: results[0].der.clone(),
             issued: OffsetDateTime::now_utc(),
             expires: OffsetDateTime::now_utc(),
+            number: 0,
+            configs: Mutex::default(),
         });
         ca.cache_leaf("renew.example.test".into(), expired.clone());
         let renewed = ca.leaf_async("renew.example.test", &own).await.unwrap();
@@ -1056,8 +1100,133 @@ mod tests {
         assert!(lock(&ca.inflight).is_empty());
     }
 
+    /// Counts the sessions the server looked up and found.
+    #[derive(Debug)]
+    struct Found(Arc<dyn StoresServerSessions>, Arc<AtomicUsize>);
+
+    impl StoresServerSessions for Found {
+        fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+            self.0.put(key, value)
+        }
+
+        fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+            self.0.get(key)
+        }
+
+        fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+            let session = self.0.take(key);
+            self.1
+                .fetch_add(usize::from(session.is_some()), Ordering::SeqCst);
+            session
+        }
+
+        fn can_cache(&self) -> bool {
+            self.0.can_cache()
+        }
+    }
+
+    async fn handshake(
+        client: &Arc<rustls::ClientConfig>,
+        server: Arc<ServerConfig>,
+    ) -> rustls::HandshakeKind {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (near, far) = tokio::io::duplex(64 << 10);
+        let name = rustls_pki_types::ServerName::try_from("a.test").unwrap();
+        let (near, far) = tokio::join!(
+            tokio_rustls::TlsConnector::from(client.clone()).connect(name, near),
+            tokio_rustls::TlsAcceptor::from(server).accept(far),
+        );
+        let (mut near, mut far) = (near.unwrap(), far.unwrap());
+        far.write_all(b"x").await.unwrap();
+        far.flush().await.unwrap();
+        // The client takes its tickets in with the bytes that follow them.
+        near.read_exact(&mut [0]).await.unwrap();
+        near.get_ref().1.handshake_kind().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_session_is_resumed_only_for_its_own_leaf_and_server_name() {
+        use rustls::HandshakeKind::{Full, Resumed};
+        let (_dir, home) = home();
+        let ca = Arc::new(generate_ca(&home).unwrap());
+        let found = Arc::new(AtomicUsize::new(0));
+        let store: Arc<dyn StoresServerSessions> = Arc::clone(&ca.sessions.store.load());
+        ca.sessions
+            .store
+            .store(Arc::new(Arc::new(Found(store, found.clone()))));
+        let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+        let alpn = &["http/1.1"];
+        let client = crate::testing::client_config(&ca.cert_der, alpn);
+
+        let due = OffsetDateTime::now_utc() - LEAF_RENEWAL;
+        let old = Arc::new(ca.issue("a.test", due).unwrap());
+        let served = ca.server_config(&old, alpn).unwrap();
+        assert!(Arc::ptr_eq(&served, &ca.server_config(&old, alpn).unwrap()));
+        assert_eq!(handshake(&client, served.clone()).await, Full);
+        assert_eq!(handshake(&client, served).await, Resumed);
+
+        ca.cache_leaf("a.test".into(), old);
+        let renewed = ca
+            .server_config_async("a.test", alpn, &tasks)
+            .await
+            .unwrap();
+        assert_eq!(handshake(&client, renewed.clone()).await, Full);
+        assert_eq!(handshake(&client, renewed.clone()).await, Resumed);
+
+        let mut nameless = (*client).clone();
+        nameless.enable_sni = false;
+        let before = found.load(Ordering::SeqCst);
+        assert_eq!(handshake(&Arc::new(nameless), renewed.clone()).await, Full);
+        assert_eq!(
+            found.load(Ordering::SeqCst),
+            before + 1,
+            "the session is found and refused for its server name"
+        );
+
+        let client = crate::testing::client_config(&ca.cert_der, alpn);
+        assert_eq!(handshake(&client, renewed.clone()).await, Full);
+        let issued = ca.next_leaf.load(Ordering::SeqCst);
+        ca.forget_sessions();
+        let after = ca
+            .server_config_async("a.test", alpn, &tasks)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&renewed, &after));
+        assert_eq!(ca.next_leaf.load(Ordering::SeqCst), issued);
+
+        assert_eq!(handshake(&client, renewed).await, Resumed);
+        assert_eq!(
+            handshake(&client, after).await,
+            Full,
+            "a handshake on a config from before the drop leaves nothing to resume"
+        );
+    }
+
+    /// A TLS 1.2 session is looked up with `get`, where TLS 1.3 uses `take`.
+    #[tokio::test]
+    async fn a_tls12_session_is_resumed_only_for_its_own_leaf() {
+        use rustls::HandshakeKind::{Full, Resumed};
+        let (_dir, home) = home();
+        let ca = generate_ca(&home).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.cert_der.clone()).unwrap();
+        let client = Arc::new(
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let served = |leaf: &Leaf| ca.server_config(leaf, &[]).unwrap();
+
+        let first = ca.issue("a.test", OffsetDateTime::now_utc()).unwrap();
+        assert_eq!(handshake(&client, served(&first)).await, Full);
+        assert_eq!(handshake(&client, served(&first)).await, Resumed);
+
+        let reissued = ca.issue("a.test", OffsetDateTime::now_utc()).unwrap();
+        assert_eq!(handshake(&client, served(&reissued)).await, Full);
+    }
+
     #[test]
-    fn a_cached_leaf_is_reissued_once_it_is_thirty_days_old() {
+    fn a_cached_leaf_is_reissued_once_it_is_fifteen_days_old() {
         let (_dir, home) = home();
         let ca = generate_ca(&home).unwrap();
         let base = OffsetDateTime::now_utc();
@@ -1065,32 +1234,38 @@ mod tests {
         let mut cache = LeafCache::default();
         cache.insert("renew-boundary.test".into(), issued.clone(), 4);
 
-        let almost = base + Duration::days(30) - Duration::seconds(1);
+        let almost = base + Duration::days(15) - Duration::seconds(1);
         assert!(cache.get("renew-boundary.test", almost).is_some());
         assert!(
             cache
-                .get("renew-boundary.test", base + Duration::days(30))
+                .get("renew-boundary.test", base + Duration::days(15))
                 .is_none()
         );
         let clock_set_back = base - Duration::seconds(1);
         assert!(cache.get("renew-boundary.test", clock_set_back).is_none());
     }
 
+    /// Chromium takes a CA in Android's system store for a public root and refuses a leaf of it
+    /// that spans too long: `HasTooLongValidity` in `net/cert/cert_verify_proc.cc`, whose lowest
+    /// limit is 47 days, for leaves issued from March 2029.
     #[test]
-    fn a_leaf_stays_valid_for_a_year_and_accepts_a_client_clock_an_hour_slow() {
+    fn a_leaf_spans_what_chromium_accepts_and_allows_for_a_wrong_client_clock() {
         let (_dir, home) = home();
         let ca = generate_ca(&home).unwrap();
-        let der = ca.leaf_der("year.example.test").unwrap();
+        let der = ca.leaf_der("span.example.test").unwrap();
         let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der).unwrap();
-        let validity = cert.validity();
-        let lifetime = validity.not_after.timestamp() - validity.not_before.timestamp();
-        assert_eq!(
-            lifetime,
-            (Duration::days(365) + Duration::hours(1)).whole_seconds()
-        );
+        let not_before = cert.validity().not_before.timestamp();
+        let not_after = cert.validity().not_after.timestamp();
+        let span = not_after - not_before;
+        assert!(span <= Duration::days(47).whole_seconds(), "{span} s");
+
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        assert!(validity.not_before.timestamp() <= now - 3599);
-        assert!(validity.not_after.timestamp() >= now + Duration::days(365).whole_seconds() - 60);
+        assert!(not_before <= now - 3599, "a clock an hour slow");
+        let left_at_renewal = not_after - now - LEAF_RENEWAL.whole_seconds();
+        assert!(
+            left_at_renewal >= Duration::days(30).whole_seconds() - 60,
+            "a clock a month fast: {left_at_renewal} s"
+        );
     }
 
     #[test]

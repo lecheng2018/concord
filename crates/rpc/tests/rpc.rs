@@ -177,6 +177,8 @@ impl ControlService for Mock {
                     code: None,
                     path: "x".into(),
                     message: "y".repeat(10_000),
+                    key: None,
+                    subject: None,
                 };
                 2
             ],
@@ -214,6 +216,20 @@ impl ControlService for Mock {
                 connections: vec![],
             }),
             self.subscription(&self.deltas),
+        ))
+    }
+
+    async fn proxy_watch(
+        &self,
+        _params: ProxyWatchParams,
+    ) -> Result<Subscription<ProxyGroups, ProxyDelta>, ApiError> {
+        Ok(Subscription::new(
+            Some(ProxyGroups {
+                order: vec![],
+                groups: vec![],
+                nodes: vec![],
+            }),
+            futures_util::stream::pending().boxed(),
         ))
     }
 }
@@ -651,6 +667,24 @@ async fn a_subscription_answers_with_sub_and_snapshot_then_numbered_batches() {
 }
 
 #[tokio::test]
+async fn the_proxy_watch_answer_starts_with_the_bytes_the_host_matches() {
+    let (mut client, _, _) = ready(Mock::default()).await;
+    let id = client.request("proxy.watch", json!({"credit": 0})).await;
+
+    let answer = timeout(Duration::from_secs(5), client.channel.recv())
+        .await
+        .expect("no answer arrived")
+        .unwrap();
+
+    let head = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sub":1,"snapshot":"#);
+    assert!(
+        answer.starts_with(head.as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+}
+
+#[tokio::test]
 async fn without_credit_the_stream_is_not_polled_at_all() {
     let (mut client, mock, _) = ready(Mock::default()).await;
     let source = queue(&mock.logs, StreamPolicy::DropOldest, 256);
@@ -722,9 +756,38 @@ async fn a_batch_collects_events_for_its_window_and_stops_at_its_size() {
     }
 }
 
+fn limited(max: u64) -> ServerConfig {
+    ServerConfig {
+        max_message: max,
+        max_reply: max,
+    }
+}
+
+#[tokio::test]
+async fn a_reply_or_an_event_may_be_larger_than_a_request() {
+    let config = ServerConfig {
+        max_message: 4096,
+        ..ServerConfig::default()
+    };
+    let (mut client, mock, _) = start_with(Mock::default(), config);
+    client.hello().await;
+
+    let answer = client.call("core.lastWarnings", Value::Null).await;
+
+    assert!(answer.to_string().len() > 4096);
+    assert!(answer.get("result").is_some(), "{answer}");
+    let source = queue(&mock.logs, StreamPolicy::DropOldest, 256);
+    client
+        .call("log.watch", json!({"credit": 16, "maxBatchMs": 0}))
+        .await;
+    let long = "h".repeat(5000);
+    source.push(entry(&long));
+    assert_eq!(client.event().await["params"]["data"][0]["text"], long);
+}
+
 #[tokio::test]
 async fn an_event_batch_fits_one_message_and_counts_an_event_that_cannot() {
-    let (mut client, mock, _) = start_with(Mock::default(), ServerConfig { max_message: 4096 });
+    let (mut client, mock, _) = start_with(Mock::default(), limited(4096));
     client.hello().await;
     let source = queue(&mock.logs, StreamPolicy::DropOldest, 256);
     client
@@ -917,7 +980,7 @@ async fn a_disconnect_stops_every_request_and_subscription_of_the_connection() {
 
 #[tokio::test]
 async fn a_result_above_the_message_limit_is_a_typed_error_not_a_dropped_message() {
-    let (mut client, _, _) = start_with(Mock::default(), ServerConfig { max_message: 4096 });
+    let (mut client, _, _) = start_with(Mock::default(), limited(4096));
     client.hello().await;
 
     let answer = client.call("core.lastWarnings", Value::Null).await;
@@ -942,7 +1005,7 @@ async fn a_result_only_its_envelope_puts_above_the_limit_is_answered_to_its_requ
     let (mut client, _, _) = ready(Mock::default()).await;
     let whole = client.call("core.lastWarnings", Value::Null).await;
     let max_message = whole.to_string().len() as u64 - 1;
-    let (mut client, _, _) = start_with(Mock::default(), ServerConfig { max_message });
+    let (mut client, _, _) = start_with(Mock::default(), limited(max_message));
     client.hello().await;
 
     let answer = client.call("core.lastWarnings", Value::Null).await;
@@ -955,7 +1018,7 @@ async fn a_result_only_its_envelope_puts_above_the_limit_is_answered_to_its_requ
 
 #[tokio::test]
 async fn an_id_too_long_for_the_payload_too_large_reply_is_answered_with_a_null_id() {
-    let (mut client, _, _) = start_with(Mock::default(), ServerConfig { max_message: 4096 });
+    let (mut client, _, _) = start_with(Mock::default(), limited(4096));
     client.hello().await;
     for (id, echoed) in [("i".repeat(100), true), ("i".repeat(4040), false)] {
         client
@@ -1289,7 +1352,7 @@ async fn a_second_request_with_an_id_in_flight_is_refused_without_touching_the_f
 
 #[tokio::test]
 async fn parameters_in_flight_are_held_to_one_message_of_bytes() {
-    let (mut client, mock, _) = start_with(Mock::default(), ServerConfig { max_message: 4096 });
+    let (mut client, mock, _) = start_with(Mock::default(), limited(4096));
     client.hello().await;
     let long = |tag: &str| json!({"options": {"testUrl": format!("{tag}{}", "x".repeat(3000))}});
     let first = client.request("config.apply", long("a")).await;

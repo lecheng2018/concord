@@ -39,7 +39,7 @@ use crate::ops::on_parse_stack;
 use crate::resources::{GeoUpdater, GeoUrls, Identity, RuleProviders, TunnelFetcher};
 use crate::route::RouteCounters;
 use crate::trust::TrustCache;
-use crate::views::{WarningView, log_warnings, warning_views};
+use crate::views::{ConfigWarnings, log_warnings};
 
 pub(crate) struct Options {
     pub current: Arc<ArcSwap<CoreOptions>>,
@@ -153,13 +153,14 @@ impl RuleEnv for DnsRules {
             .rule_sets
             .get(name)
             .ok_or_else(|| format!("not found rule-set: {name}"))?;
-        if handle.behavior() == concord_rules::Behavior::Domain {
+        if handle.declared() == Some(concord_rules::Behavior::Domain) {
             return Err(format!(
                 "rule provider type error, expect ipcidr,actual {}",
-                handle.behavior().name()
+                concord_rules::Behavior::Domain.name()
             )
             .into());
         }
+        handle.use_for_ip();
         Ok(Arc::new(RuleSetIp(handle, self.geo.clone())))
     }
 }
@@ -255,7 +256,7 @@ pub(crate) struct Applied {
     pub store_fake_ip: bool,
     pub sniffing: bool,
     pub fell_back: bool,
-    pub inbounds: Vec<concord_inbound::NamedListener>,
+    pub inbounds: crate::inbounds::Inbounds,
     pub inbound_tls: Option<Arc<dyn concord_inbound::TlsDialer>>,
     pub mesh: Option<concord_mesh::TailscaleSpec>,
     pub stop: CancellationToken,
@@ -271,7 +272,7 @@ pub(crate) struct Built {
     pub outbounds: Arc<Outbounds>,
     pub rule_providers: Arc<RuleProviders>,
     pub deferred_geo: Vec<GeoFile>,
-    pub warnings: Vec<WarningView>,
+    pub warnings: ConfigWarnings,
     pub mitm: concord_config::MitmDef,
     pub modules: Vec<concord_config::mitm::modules::AppliedModule>,
     pub trust: Arc<TrustStore>,
@@ -498,8 +499,8 @@ pub(crate) async fn build(
     let nodes = outbounds.env().nodes.clone();
     let mesh_spec = tailscale_spec(shared, home, &profile, staged_mesh, &dns, nodes)?;
 
-    let warnings = warning_views(&profile, shared.android);
-    log_warnings(&warnings);
+    let warnings = ConfigWarnings::new(&profile, &outbounds);
+    log_warnings(&warnings.read());
     let deferred_geo = program.deferred_geo().to_vec();
 
     let runtime = Runtime::new(concord_tunnel::RuntimeParts {
@@ -566,10 +567,7 @@ fn build_inbounds(
     trust: &Arc<TrustStore>,
     dns: Arc<Resolver>,
     inbounds: &concord_config::listener::InboundDefs,
-) -> (
-    Vec<concord_inbound::NamedListener>,
-    crate::inbounds::Carried,
-) {
+) -> (crate::inbounds::Inbounds, crate::inbounds::Carried) {
     let resolver: Arc<dyn concord_common::HostResolver> = dns;
     let proxy_tasks = shared.proxy_tasks.tasks();
     let none = crate::inbounds::Carried::default();

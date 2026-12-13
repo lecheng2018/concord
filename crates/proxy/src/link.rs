@@ -37,9 +37,9 @@ pub(crate) struct LinkSpec<'a> {
 
 tokio::task_local! {
     /// The nodes whose pools this task is dialing for. A pool dial starts a fresh
-    /// `DialCx`, so a `dialer-proxy` loop back through the node shows here instead. This
-    /// holds only while pool dials run on the calling task; a pool that spawns its dial
-    /// must carry the chain into the task.
+    /// `DialCx`, so a `dialer-proxy` loop back through the node shows here instead. A pool
+    /// that spawns its dial must carry the chain into the task. A dial that its waiters drive,
+    /// as a sing-mux session's is, reads the chain of whichever of them is polling it.
     static POOL_DIALS: Vec<Arc<str>>;
 }
 
@@ -188,9 +188,9 @@ impl Secure {
     fn place(
         secure: Option<Secure>,
         stack: TransportStack,
-    ) -> (Option<TlsConnector>, TransportStack) {
+    ) -> (Option<Box<TlsConnector>>, TransportStack) {
         match secure {
-            Some(Secure::Tls(tls)) => (Some(*tls), stack),
+            Some(Secure::Tls(tls)) => (Some(tls), stack),
             Some(Secure::ShadowTls(client)) => (None, stack.under(Layer::ShadowTls(client))),
             None => (None, stack),
         }

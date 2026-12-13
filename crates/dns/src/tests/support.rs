@@ -335,6 +335,7 @@ impl UpstreamDialer for NoDialerImpl {
         &self,
         _via: &str,
         _target: &concord_common::Address,
+        _lookup: &dyn crate::UpstreamLookup,
     ) -> std::io::Result<concord_common::BoxStream> {
         Err(std::io::Error::other("no tunnel in tests"))
     }
@@ -371,6 +372,7 @@ impl UpstreamDialer for NodeDialer {
         &self,
         _via: &str,
         _target: &concord_common::Address,
+        _lookup: &dyn crate::UpstreamLookup,
     ) -> std::io::Result<concord_common::BoxStream> {
         if let Some(host) = self.own_server {
             let resolver = self.resolver.get().and_then(Weak::upgrade).unwrap();
@@ -410,6 +412,10 @@ impl UdpDialer {
     pub fn asked(&self) -> Vec<(String, concord_common::Address)> {
         lock(&self.asked).clone()
     }
+
+    pub fn connects(&self) -> Vec<(String, concord_common::Address)> {
+        lock(&self.connects).clone()
+    }
 }
 
 struct NoNames;
@@ -440,12 +446,18 @@ impl UpstreamDialer for UdpDialer {
         self.names.contains(&via)
     }
 
+    /// DIRECT asks for an address, as the tunnel does of an L3 outbound.
     async fn connect(
         &self,
         via: &str,
         target: &concord_common::Address,
+        lookup: &dyn crate::UpstreamLookup,
     ) -> std::io::Result<concord_common::BoxStream> {
-        lock(&self.connects).push((via.to_string(), target.clone()));
+        let target = match via {
+            "DIRECT" => lookup.lookup(target).await?,
+            _ => target.clone(),
+        };
+        lock(&self.connects).push((via.to_string(), target));
         Err(std::io::Error::other(format!("no tcp through {via}")))
     }
 
@@ -511,10 +523,15 @@ fn quic_server_config(alpn: &[u8]) -> quinn::ServerConfig {
 
 /// DNS over HTTP/3: GET `?dns=` answered with `application/dns-message`.
 pub async fn serve_h3(handler: Handler) -> Server {
+    serve_h3_with(handler, quinn::TransportConfig::default()).await
+}
+
+pub async fn serve_h3_with(handler: Handler, transport: quinn::TransportConfig) -> Server {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let endpoint =
-        quinn::Endpoint::server(quic_server_config(b"h3"), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut config = quic_server_config(b"h3");
+    config.transport_config(Arc::new(transport));
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = endpoint.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&hits);

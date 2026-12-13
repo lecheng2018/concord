@@ -166,14 +166,22 @@ impl Encoder for Socks5Udp {
     }
 
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
-        let len = 3 + SOCKS.len(dst);
-        let head = pkt.prepend(len);
-        head.get_mut(..3)
-            .ok_or_else(|| fail("short header"))?
-            .fill(0);
-        SOCKS.write_into(dst, head.get_mut(3..).unwrap_or_default())?;
+        write_udp_header(dst, pkt.prepend(3 + SOCKS.len(dst)))?;
         Ok(())
     }
+
+    fn prefix(&self, dst: &Address, head: &mut [u8]) -> Option<io::Result<usize>> {
+        Some(write_udp_header(dst, head))
+    }
+}
+
+/// RSV, FRAG 0 and the destination (RFC 1928, section 7).
+fn write_udp_header(dst: &Address, out: &mut [u8]) -> io::Result<usize> {
+    let (reserved, address) = out
+        .split_at_mut_checked(3)
+        .ok_or_else(|| fail("short header"))?;
+    reserved.fill(0);
+    Ok(3 + SOCKS.write_into(dst, address)?)
 }
 
 impl Opener for Socks5Udp {
@@ -219,9 +227,13 @@ pub(crate) fn build(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use tokio::io::duplex;
 
     use super::*;
+    use crate::testing::{outbound, send_round, test_env};
+    use concord_common::recv_packet;
 
     async fn fake_server(mut io: tokio::io::DuplexStream, expect_auth: bool) -> Vec<u8> {
         let mut head = [0u8; 2];
@@ -308,6 +320,220 @@ mod tests {
             CoreError::of(&err),
             Some(CoreError::TargetRefused(_))
         ));
+    }
+
+    /// Answers one UDP ASSOCIATE with `relay`, then keeps the control connection open.
+    async fn associate_once(listener: tokio::net::TcpListener, relay: SocketAddr) {
+        let (mut control, _) = listener.accept().await.unwrap();
+        let mut greeting = [0u8; 3];
+        control.read_exact(&mut greeting).await.unwrap();
+        control.write_all(&[5, 0]).await.unwrap();
+        let mut request = [0u8; 10];
+        control.read_exact(&mut request).await.unwrap();
+        let port = relay.port().to_be_bytes();
+        let reply = [5, 0, 0, 1, 127, 0, 0, 1, port[0], port[1]];
+        control.write_all(&reply).await.unwrap();
+        let _ = control.read(&mut request).await;
+    }
+
+    /// A session through a SOCKS5 server whose relay is `relay`.
+    #[allow(clippy::disallowed_methods, reason = "a loopback listener")]
+    async fn session_to(relay: &tokio::net::UdpSocket) -> Arc<dyn PacketSession> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(associate_once(listener, relay.local_addr().unwrap()));
+        let outbound = outbound(&serde_json::json!({
+            "name": "s", "type": "socks5", "server": "127.0.0.1", "port": port, "udp": true,
+        }));
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        outbound
+            .associate(&cx, &Address::new("203.0.113.9", 53))
+            .await
+            .unwrap()
+    }
+
+    fn round() -> Vec<Vec<u8>> {
+        (0..8u8).map(|i| vec![i; 100]).collect()
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut wire = vec![0, 0, 0, 1, 203, 0, 113, 9, 0, 53];
+        wire.extend_from_slice(payload);
+        wire
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback relay")]
+    async fn a_round_of_datagrams_reaches_the_relay_framed_for_its_destination() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            let payloads = round();
+
+            let sends = send_round(&*session, &payloads, "203.0.113.9:53".parse().unwrap()).await;
+
+            let batched = concord_platform::UdpBatch::SENDS_CONNECTED;
+            assert_eq!(sends, if batched { 1 } else { payloads.len() });
+            let mut got = [0u8; 2048];
+            for payload in &payloads {
+                let n = relay.recv(&mut got).await.unwrap();
+                assert_eq!(got[..n], framed(payload));
+            }
+        })
+        .await
+        .expect("timed out");
+    }
+
+    async fn reach(
+        session: &dyn PacketSession,
+        relay: &tokio::net::UdpSocket,
+        payload: &[u8],
+    ) -> SocketAddr {
+        let mut packet = PacketBuf::from_slice(payload);
+        let dst = Address::new("203.0.113.9", 53);
+        session.send(&mut packet, &dst).await.unwrap();
+        let mut got = [0u8; 2048];
+        let (n, from) = relay.recv_from(&mut got).await.unwrap();
+        assert_eq!(got[..n], framed(payload));
+        from
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "loopback sockets")]
+    async fn only_the_announced_relay_is_heard() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            let client = reach(&*session, &relay, b"ping").await;
+            let client = SocketAddr::from(([127, 0, 0, 1], client.port()));
+
+            other.send_to(&framed(b"stranger"), client).await.unwrap();
+            relay.send_to(&framed(b"relay"), client).await.unwrap();
+
+            let (reply, _) = recv_packet(&*session).await.unwrap();
+            assert_eq!(reply.as_slice(), b"relay");
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "loopback sockets")]
+    async fn a_relay_away_for_a_while_keeps_its_session() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = relay.local_addr().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            reach(&*session, &relay, b"before").await;
+            drop(relay);
+            let mut packet = PacketBuf::from_slice(b"lost");
+            let dst = Address::new("203.0.113.9", 53);
+            session.send(&mut packet, &dst).await.unwrap();
+            let mut reply = std::pin::pin!(recv_packet(&*session));
+            // Long enough for the port-unreachable to reach the waiting receive.
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut reply).await;
+            assert!(
+                early.is_err(),
+                "the receive ended: {:?}",
+                early.map(|r| r.err())
+            );
+
+            let relay = tokio::net::UdpSocket::bind(at).await.unwrap();
+            let client = reach(&*session, &relay, b"after").await;
+            let client = SocketAddr::from(([127, 0, 0, 1], client.port()));
+            relay.send_to(&framed(b"back"), client).await.unwrap();
+
+            assert_eq!(reply.await.unwrap().0.as_slice(), b"back");
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback relay")]
+    async fn no_datagram_is_lost_to_the_report_of_an_earlier_one() {
+        let mut relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = relay.local_addr().unwrap();
+        let dst = Address::new("203.0.113.9", 53);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            for in_a_round in [false, true] {
+                drop(relay);
+                let mut packet = PacketBuf::from_slice(b"lost");
+                session.send(&mut packet, &dst).await.unwrap();
+                // For the port-unreachable to arrive, with no receive waiting to take it.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                relay = tokio::net::UdpSocket::bind(at).await.unwrap();
+
+                if in_a_round {
+                    let payloads = round();
+                    send_round(&*session, &payloads, "203.0.113.9:53".parse().unwrap()).await;
+                    let mut got = [0u8; 2048];
+                    for payload in &payloads {
+                        let n = relay.recv(&mut got).await.unwrap();
+                        assert_eq!(got[..n], framed(payload));
+                    }
+                } else {
+                    reach(&*session, &relay, b"next").await;
+                }
+            }
+        })
+        .await
+        .expect("timed out");
+    }
+
+    /// A receiver that takes coalesced datagrams reads a segmented send as one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback relay")]
+    async fn a_round_to_the_relay_leaves_in_one_segmented_send() {
+        use quinn::udp::{RecvMeta, UdpSocketState};
+
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let state = UdpSocketState::new((&relay).into()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            let payloads = round();
+
+            send_round(&*session, &payloads, "203.0.113.9:53".parse().unwrap()).await;
+
+            let mut got = [0u8; 65_536];
+            let mut meta = [RecvMeta::default()];
+            loop {
+                relay.readable().await.unwrap();
+                let mut bufs = [io::IoSliceMut::new(&mut got)];
+                let read = relay.try_io(tokio::io::Interest::READABLE, || {
+                    state.recv((&relay).into(), &mut bufs, &mut meta)
+                });
+                match read {
+                    Ok(_) => break,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(err) => panic!("{err}"),
+                }
+            }
+            let wire: Vec<u8> = payloads.iter().flat_map(|p| framed(p)).collect();
+            assert_eq!(meta[0].stride, framed(&payloads[0]).len());
+            assert_eq!(got[..meta[0].len], wire);
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[test]
+    fn the_header_written_beside_a_payload_is_the_one_encode_puts_before_it() {
+        for dst in [
+            Address::new("203.0.113.9", 53),
+            Address::new("2001:db8::9", 443),
+            Address::new("example.com", 80),
+        ] {
+            let mut whole = PacketBuf::from_slice(b"payload");
+            Socks5Udp.encode(&mut whole, &dst).unwrap();
+            let mut head = [0xff; 64];
+            let len = Socks5Udp.prefix(&dst, &mut head).unwrap().unwrap();
+            assert_eq!([&head[..len], b"payload"].concat(), whole.as_slice());
+        }
     }
 
     #[test]

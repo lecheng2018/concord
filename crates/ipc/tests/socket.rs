@@ -130,13 +130,14 @@ async fn connect(limit: Option<u64>) -> Core {
             control,
             ServerConfig {
                 max_message: limit.unwrap_or(concord_proto::MAX_MESSAGE),
+                max_reply: limit.unwrap_or(concord_proto::MAX_REPLY),
             },
         );
         server.serve(channel).await;
     });
     let (mut stream, _) = listener.accept().await.unwrap();
     respond(&mut stream, &token(TOKEN)).await.unwrap();
-    let (reader, writer) = FramedChannel::new(stream).split();
+    let (reader, writer) = FramedChannel::host(stream).split();
     let mut peer = Peer {
         reader,
         writer,
