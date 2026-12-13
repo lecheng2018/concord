@@ -138,7 +138,7 @@ jobs:
           feats=""
           if [ "${{ inputs.jemalloc }}" != "false" ]; then feats="--features jemalloc"; fi
           echo "构建: cross build --release --locked --target $TRIPLE -p concord-desktop $feats"
-          cross build --release --locked --target "$TRIPLE" -p concord-desktop $feats
+          cross build --release --locked --target "$TRIPLE" -p concord-desktop $feats --config 'profile.release.panic="abort"'
 
       - name: Strip
         if: ${{ inputs.strip != false }}
